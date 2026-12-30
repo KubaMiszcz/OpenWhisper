@@ -1418,21 +1418,29 @@ class TranscriptionRuntime:
         discarded = capturing and recorder.capture_canceled is True
         recording = capturing and not discarded
         logger.info(f"Cancel called. Recording: {recording}")
+        # A recording with a job and context of its own is not the slot's job:
+        # a Cancel aimed at it leaves that job running. A stopped capture that
+        # is only in its post-roll is the slot's job already.
+        separate = (recording and self._capture is not self._work
+                    and self._capture.job is not None)
+        target = self._capture if separate else self._work
         with self._job_lock:
             # Under the lock _settle reads it with: a job either sees this
             # cancel before it delivers, or was already settled.
-            working = self._job_active and (not self._work.saving or self._has_pending_retries())
+            working = (not separate and self._job_active
+                       and (not self._work.saving or self._has_pending_retries()))
             repeat = working and self._work.cancel_requested.is_set()
             if working:
                 # A stop's post-roll, the worker, filters, routing and
                 # cleanup each look at it.
                 self._work.cancel_requested.set()
-            job = self._work.active_job if self._job_active else self._capture.job
-            live_recording = self._capture.job is not None
+            job = (self._work.active_job if self._job_active and not separate
+                   else self._capture.job)
+            live_recording = target.job is not None
         if repeat or (discarded and not working):
             return True  # the first Cancel is already stopping it
-        self._work.cancel_started_at = time.monotonic() if recording or working else 0.0
-        if self._work.cancel_started_at:
+        target.cancel_started_at = time.monotonic() if recording or working else 0.0
+        if target.cancel_started_at:
             if live_recording:
                 self._recording_cue("cancel")
             self._end_preview()
@@ -1444,6 +1452,9 @@ class TranscriptionRuntime:
                         if job is not None and job.mode == JobMode.WALKTHROUGH
                         else OverlayState.CANCELING)
         if recording:
+            if working:
+                # Its post-roll may be waiting on the host's reply.
+                self._release_remote_recording(self._work, pending_only=True)
             self._cancel_recording(cancel_state)
             return True
         if self.controller.current_backend and self.controller.current_backend.is_transcribing:
@@ -1475,10 +1486,13 @@ class TranscriptionRuntime:
         self.controller.overlay_state_update.emit(cancel_state)
         self.controller.status_update.emit("Recording canceled")
         logger.info("Recording canceled")
-        if not self.has_active_job and self._work.cancel_started_at:
+        # A recording that is the slot's job too is timed when that job ends.
+        recording = self._capture
+        if ((recording is not self._work or not self.has_active_job)
+                and recording.cancel_started_at):
             from services.system.diagnostics import record_metrics
-            record_metrics(cancel_s=time.monotonic() - self._work.cancel_started_at)
-            self._work.cancel_started_at = 0.0
+            record_metrics(cancel_s=time.monotonic() - recording.cancel_started_at)
+            recording.cancel_started_at = 0.0
 
     def _cancel_transcription(self, cancel_state: OverlayState) -> None:
         backend = self.controller.current_backend
