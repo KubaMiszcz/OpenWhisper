@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 import sys
@@ -22,6 +23,7 @@ from services.automation.events import publish as publish_event
 from services.speech.dictation_pipeline import JobMode
 from services.input.hotkey_manager import is_accessibility_trusted, send_paste
 from services.runtime.command import CommandRefused
+from services.runtime.job_context import JobContext, RemoteRecording, StopTiming
 from services.storage.history_manager import RetryStorageFull, history_manager
 from services.storage.models import FAILED_RECORDING_KIND
 from services.cleanup.transcript_cleanup import (
@@ -38,7 +40,6 @@ from services.cleanup.cleanup_profiles import (
     load_cleanup_profiles,
     recording_profile,
 )
-from services.speech.incremental_dictation import IncrementalDictation
 from services.speech.batch_upload import (
     BatchItemResult,
     BatchResult,
@@ -187,30 +188,6 @@ EMPTY_PREVIEW_FALLBACK_MESSAGE = (
 
 
 @dataclasses.dataclass
-class _StopTiming:
-    """Monotonic timestamps owned by one stopped recording's job slot."""
-
-    requested_at: float
-    processing_at: float
-    result_at: float | None = None
-
-
-@dataclasses.dataclass
-class _RemoteRecording:
-    """One capture's host reply. Only decoder workers wait for it."""
-
-    backend: Any
-    ready: threading.Event = dataclasses.field(default_factory=threading.Event)
-    # None until accepted. Older hosts accept without issuing an ID ("").
-    recording_id: str | None = None
-    error: str = ""
-
-    def wait_for_host(self) -> bool:
-        self.ready.wait()
-        return self.recording_id is not None
-
-
-@dataclasses.dataclass
 class _RetryBatch:
     entry_ids: tuple[str, ...]
     position: int = 0
@@ -221,8 +198,55 @@ class _RetryBatch:
         return self.position < len(self.entry_ids)
 
 
+class _ContextField:
+    """A runtime attribute that is a field of one of its job contexts.
+
+    The names from before JobContext, which the controller and the tests use.
+    The runtime itself says which context it means.
+    """
+
+    def __init__(self, context: str):
+        self.context = context
+
+    def __set_name__(self, owner, name: str) -> None:
+        self.field = name.removeprefix("_")
+
+    def __get__(self, runtime, owner=None) -> Any:
+        if runtime is None:
+            return self
+        return getattr(getattr(runtime, self.context), self.field)
+
+    def __set__(self, runtime, value: Any) -> None:
+        setattr(getattr(runtime, self.context), self.field, value)
+
+
 class TranscriptionRuntime:
     """Owns recording flow and transcription job orchestration."""
+
+    @functools.cached_property
+    def _capture(self) -> JobContext:
+        """The recording being made, and what it chose."""
+        return JobContext()
+
+    @functools.cached_property
+    def _work(self) -> JobContext:
+        """The job in the slot. Today the same context as the recording's."""
+        return self._capture
+
+    _job = _ContextField("_capture")
+    _recording_profile = _ContextField("_capture")
+    _profile_settings = _ContextField("_capture")
+    _meeting_asr = _ContextField("_capture")
+    _meeting_mode = _ContextField("_capture")
+    _remote_recording = _ContextField("_capture")
+    _walkthrough = _ContextField("_capture")
+    _incremental = _ContextField("_capture")
+    _active_job = _ContextField("_work")
+    _cancel_requested = _ContextField("_work")
+    _filter_canceled = _ContextField("_work")
+    _delivery_html = _ContextField("_work")
+    _last_cleanup_failure = _ContextField("_work")
+    _deliver_to_clipboard = _ContextField("_work")
 
     def __init__(
         self,
@@ -239,94 +263,27 @@ class TranscriptionRuntime:
         self._job_lock = threading.Lock()
         self._capture_lock = threading.RLock()
         self._job_active = False
-        # Backends reset their own cancel flag on every transcribe() call, so
-        # a cancel that lands between files of a batch would be lost; this
-        # event outlives the individual calls. Each job gets its own
-        # (_claim_job), so the next job never un-cancels one whose filters
-        # or routing are still being stopped.
-        self._cancel_requested = threading.Event()
         # The job's event also ends a cleanup request's wait, so a Cancel
         # during "Cleaning up..." frees the job instead of waiting on the provider.
         self._transcript_cleanup = TranscriptCleanup(
-            cancel_event=self._cancel_requested, defer_client=True
+            cancel_event=self._work.cancel_requested, defer_client=True
         )
-        # Why the most recent cleanup pass fell back to raw text, or None.
-        self._last_cleanup_failure: Optional[str] = None
-        # The cleanup profile that pass formatted with, or None.
-        self._formatting_profile = None
-        # Why an action got different words than it asked for (its transform
-        # couldn't run); set by the worker, shown with the outcome.
-        self._shaping_notice = ""
-        # Dictation lands in whatever application the hotkey was pressed in, so
-        # its result is copied and pasted. An upload is started from inside the
-        # window and its result stays there; the Upload File tab has its own
-        # Copy buttons. Set per job after the slot is claimed.
-        self._deliver_to_clipboard = True
-        self._retry_entry_id: Optional[str] = None
         self._retry_batch: Optional[_RetryBatch] = None
-        self._remote_recording: _RemoteRecording | None = None
         self._reservation_lock = threading.Lock()
-        self._meeting_asr = None
-        self._meeting_mode = ""
-        self._remote_retry_exhausted = False
-        self._recording_profile: CleanupProfile | None = None
-        self._profile_settings: Optional[Dict[str, Any]] = None
-        self._auto_profiles: tuple[CleanupProfile, ...] = ()
-        #: The recording started with standard cleanup on and nothing else asked for.
-        self._standard_cleanup = False
-        # The recording's DictationJob from its start until its stop claims
-        # the slot; uploads never inherit one.
-        self._job: Optional[dictation_pipeline.DictationJob] = None
-        # The job whose live preview is published: from just after
-        # recording.started until just before recording.stopped or
-        # recording.canceled. Read and changed under _job_lock.
-        self._previewing: Optional[dictation_pipeline.DictationJob] = None
-        # The job the claimed slot is working on. The worker, delivery and
-        # history read only this, copied to a local first.
-        self._active_job: Optional[dictation_pipeline.DictationJob] = None
-        # The slot's result was delivered (or its failure reported): the
-        # slot is held only while history or the audio is saved, and a
-        # Cancel has nothing left to stop. Read and changed under _job_lock.
-        self._saving = False
-        # Rich-text alternative for the transcript being delivered, set by
-        # the worker before it emits transcription_completed.
-        self._delivery_html = ""
-        # The same transcript before snippets expanded, set alongside: what
-        # Stats count as words said.
-        self._spoken_text = ""
-        # Stats-only counts for the transcript being delivered: snippets,
-        # dictionary corrections, a walkthrough's screenshots.
-        self._stats_counts: dict = {}
-        self._retranscription = False
         # The last status _apply_clipboard_and_paste showed; a rewrite that
         # was not pasted repeats it near the pointer.
         self._delivery_status = ""
-        # A rewrite claimed the slot and has not been submitted yet.
-        self._rewrite_pending = False
-        # The failure being reported is a CommandRefused; set by the worker
-        # just before transcription_failed, read by on_transcription_error.
-        self._refused = False
-        # A text filter answered that it handled the words: save them, but
-        # deliver nothing. Set by the worker, read by on_transcription_complete.
-        self._filter_canceled = False
-        # Route by voice's judge couldn't answer, so the words are pasted;
-        # with Route by voice a notice says why. Set by the worker, read by
-        # _deliver.
-        self._route_failed = False
-        # Decodes a long dictation's completed windows while it is recorded.
-        self._incremental = IncrementalDictation()
-        # The walkthrough job's WalkthroughSession, from its start until the
-        # job ends; read and changed under _job_lock.
-        self._walkthrough: Any = None
         # Stops the AI write-up of a finished walkthrough while one runs,
         # after its job; Qt thread only.
         self._write_up_cancel: Optional[threading.Event] = None
-        self._stop_timing: _StopTiming | None = None
-        self._cancel_started_at = 0.0
         # True only while _cancel_recording announces that the recording stopped.
         self.canceling_recording = False
-        # Parallel system-audio loopback capture for post-stop AEC.
-        self._echo_capture: Any = None
+
+    def _contexts(self) -> tuple[JobContext, ...]:
+        """The recording's context and the slot's, once when they are one."""
+        if self._capture is self._work:
+            return (self._capture,)
+        return (self._capture, self._work)
 
     @property
     def has_active_job(self) -> bool:
@@ -347,8 +304,8 @@ class TranscriptionRuntime:
         still working on its result (not one only being saved), that no
         Cancel has reached yet."""
         with self._job_lock:
-            working = (self._job_active and (not self._saving or self._has_pending_retries())
-                       and not self._cancel_requested.is_set())
+            working = (self._job_active and (not self._work.saving or self._has_pending_retries())
+                       and not self._work.cancel_requested.is_set())
         recorder = self.controller.recorder
         return working or (bool(recorder.is_recording) and recorder.capture_canceled is not True)
 
@@ -361,7 +318,7 @@ class TranscriptionRuntime:
         recording's.
         """
         with self._job_lock:
-            return self._active_job if self._job_active else self._job
+            return self._work.active_job if self._job_active else self._capture.job
 
     def _settle(self) -> bool:
         """Mark the slot's outcome decided: from here a Cancel stops nothing.
@@ -372,16 +329,17 @@ class TranscriptionRuntime:
             (and is honored) or after (and reaches running actions instead).
         """
         with self._job_lock:
-            self._saving = True
-            return self._cancel_requested.is_set()
+            self._work.saving = True
+            return self._work.cancel_requested.is_set()
 
     def begin_shutdown(self) -> None:
-        self._cancel_requested.set()
-        self._release_remote_recording()
+        self._work.cancel_requested.set()
         if self._write_up_cancel is not None:
             self._write_up_cancel.set()
-        self._discard_echo_capture()
-        self._incremental.discard()
+        for context in self._contexts():
+            self._release_remote_recording(context)
+            self._discard_echo_capture(context)
+            context.incremental.discard()
 
     def close(self) -> None:
         """Release long-lived HTTP clients after worker threads have stopped."""
@@ -396,12 +354,12 @@ class TranscriptionRuntime:
                     or (require_idle_recorder and self.controller.recorder.is_recording)):
                 return False
             self._job_active = True
-            self._active_job = job
+            self._work.active_job = job
             # A new event rather than a cleared one: a program filter the
             # last job abandoned on its cancel looks again only every 50 ms,
             # and must still see that cancel to be stopped.
-            self._cancel_requested = threading.Event()
-            self._transcript_cleanup.cancel_event = self._cancel_requested
+            self._work.cancel_requested = threading.Event()
+            self._transcript_cleanup.cancel_event = self._work.cancel_requested
         self._rearm_remote_engine()
         return True
 
@@ -419,20 +377,19 @@ class TranscriptionRuntime:
                 return {"reason": "OpenWhisper is in use on this computer"}
             return c.remote_engine.prepare_update()
 
-    def _forget_recording(self) -> None:
-        """Drop the recording's job and profile so no later job inherits them."""
-        self._release_remote_recording()
-        self._discard_echo_capture()
-        self._meeting_asr = None
-        self._meeting_mode = ""
+    def _forget_recording(self, context: Optional[JobContext] = None) -> None:
+        """Drop the recording's job and profile so no later job inherits them.
+
+        ``context`` is the recording's, or the slot's for a job that did not
+        come from a recording.
+        """
+        context = context or self._capture
+        self._release_remote_recording(context)
+        self._discard_echo_capture(context)
         with self._job_lock:
-            self._job = None
-            self._previewing = None
-            self._recording_profile = None
-            self._profile_settings = None
-            self._auto_profiles = ()
+            context.forget_recording()
         # A stop that failed leaves no transcript, but the screenshots stay.
-        self._end_walkthrough(keep=True)
+        self._end_walkthrough(keep=True, context=context)
 
     def _start_echo_capture(self, settings: Optional[Dict[str, Any]]) -> bool:
         """Start parallel loopback capture when echo cancellation is enabled."""
@@ -452,16 +409,19 @@ class TranscriptionRuntime:
             capture = LoopbackReferenceCapture()
             capture.start()
             with self._job_lock:
-                self._echo_capture = capture
+                self._capture.echo_capture = capture
             return True
         except Exception:
             logger.warning("Echo cancellation could not start", exc_info=True)
             return False
 
-    def _stop_echo_capture(self, *, discard: bool = False) -> Any:
-        """Stop and take the active loopback reference capture, if any."""
+    def _stop_echo_capture(
+        self, context: Optional[JobContext] = None, *, discard: bool = False,
+    ) -> Any:
+        """Stop and take the recording's loopback reference capture, if any."""
+        context = context or self._capture
         with self._job_lock:
-            capture, self._echo_capture = self._echo_capture, None
+            capture, context.echo_capture = context.echo_capture, None
         if capture is None:
             return None
         try:
@@ -470,12 +430,12 @@ class TranscriptionRuntime:
             logger.warning("Echo cancellation loopback stop failed", exc_info=True)
             return None
 
-    def _discard_echo_capture(self) -> None:
-        self._stop_echo_capture(discard=True)
+    def _discard_echo_capture(self, context: Optional[JobContext] = None) -> None:
+        self._stop_echo_capture(context, discard=True)
 
     def _apply_echo_cancellation(self, audio_path: str, reference: Any) -> None:
         """Run offline WebRTC AEC3 on the saved dictation WAV; fail open on error."""
-        if reference is None or self._cancel_requested.is_set():
+        if reference is None or self._work.cancel_requested.is_set():
             return
         try:
             from services.audio.echo_cancellation import cancel_echo_in_wav
@@ -524,13 +484,14 @@ class TranscriptionRuntime:
         None once its recording stopped: from then on it is transcribed.
         """
         with self._job_lock:
-            session = self._walkthrough
+            session = self._capture.walkthrough
         return session if session is not None and session.open else None
 
-    def _end_walkthrough(self, *, keep: bool) -> None:
+    def _end_walkthrough(self, *, keep: bool, context: Optional[JobContext] = None) -> None:
         """Let go of the walkthrough; its files stay unless the user canceled it."""
+        context = context or self._capture
         with self._job_lock:
-            session, self._walkthrough = self._walkthrough, None
+            session, context.walkthrough = context.walkthrough, None
         if session is None:
             return
         if keep or session.recovering:
@@ -545,7 +506,7 @@ class TranscriptionRuntime:
         being published finishes first and none comes after.
         """
         with self._job_lock:
-            self._previewing = None
+            self._capture.previewing = None
 
     def publish_preview(self, job, text: str, final: bool) -> None:
         """``transcription.preview`` for ``job`` while it records; any thread.
@@ -554,7 +515,7 @@ class TranscriptionRuntime:
         delivered live only; they never fill the replay buffer.
         """
         with self._job_lock:
-            if job is None or getattr(self._previewing, "id", None) != job.id:
+            if job is None or getattr(self._capture.previewing, "id", None) != job.id:
                 return
             publish_event(
                 event_catalog.TRANSCRIPTION_PREVIEW,
@@ -575,44 +536,24 @@ class TranscriptionRuntime:
             backend.reset_cancel_flag()
 
     def _finish_job(self) -> None:
-        job = self._active_job
+        work = self._work
+        job = work.active_job
         if job is not None and job.mode == JobMode.WALKTHROUGH:
-            self._end_walkthrough(keep=True)
-        self._stop_timing = None
-        if self._cancel_started_at:
+            self._end_walkthrough(keep=True, context=work)
+        if work.cancel_started_at:
             from services.system.diagnostics import record_metrics
-            record_metrics(cancel_s=time.monotonic() - self._cancel_started_at)
-            self._cancel_started_at = 0.0
-        self._release_remote_recording()
-        self._meeting_asr = None
-        self._meeting_mode = ""
+            record_metrics(cancel_s=time.monotonic() - work.cancel_started_at)
+            work.cancel_started_at = 0.0
+        self._release_remote_recording(work)
         with self._job_lock:
-            self._recording_profile = None
-            self._profile_settings = None
-            self._auto_profiles = ()
-            self._job = None
-            self._active_job = None
-            self._delivery_html = ""
-            self._spoken_text = ""
-            self._stats_counts = {}
-            self._rewrite_pending = False
-            self._refused = False
-            self._filter_canceled = False
-            self._route_failed = False
-            self._formatting_profile = None
-            self._shaping_notice = ""
-            self._saving = False
             # Retry all owns the slot through each save. Never launch the next
             # decode until this recording's result is durable or has failed.
             batch = self._retry_batch
-            canceled = self._cancel_requested.is_set()
+            canceled = work.cancel_requested.is_set()
             self._job_active = self._has_pending_retries() and not canceled
             if not self._job_active:
                 self._retry_batch = None
-            self._deliver_to_clipboard = True
-            self._retry_entry_id = None
-            self._retranscription = False
-            self._remote_retry_exhausted = False
+            work.reset_after_job()
         if batch is not None:
             if batch.pending and not canceled:
                 self._submit_next_retry(batch)
@@ -668,10 +609,10 @@ class TranscriptionRuntime:
         self.controller.status_update.emit(message + ' — preserving captured audio')
         self.controller.streaming_runtime.cancel_streaming_session()
         self._discard_echo_capture()
-        self._incremental.discard()
+        self._capture.incremental.discard()
         if self.has_active_job:
             return  # finish_recording_job observes last_capture_error after the save
-        if self._claim_job(self._job):
+        if self._claim_job(self._capture.job):
             self.controller.executor.submit(self.finish_recording_job)
 
     def start_recording(
@@ -718,7 +659,7 @@ class TranscriptionRuntime:
                                          prepared_journal=prepared_journal):
                 return False
             with self._job_lock:
-                self._walkthrough = session
+                self._capture.walkthrough = session
             journal = getattr(self.controller.recorder, "_audio_spool", None)
             if journal is not None:
                 try:
@@ -846,11 +787,11 @@ class TranscriptionRuntime:
         try:
             if (getattr(backend, "is_remote", False) is True
                     and callable(getattr(backend, "reserve_recording", None))):
-                recording = _RemoteRecording(backend)
+                recording = RemoteRecording(backend)
                 with self._job_lock:
-                    self._remote_recording = recording
+                    self._capture.remote_recording = recording
                 threading.Thread(
-                    target=self._reserve_remote_recording, args=(recording,),
+                    target=self._reserve_remote_recording, args=(recording, self._capture),
                     name="remote-recording-begin", daemon=True,
                 ).start()
             meeting_mode = ""
@@ -873,8 +814,8 @@ class TranscriptionRuntime:
             return False
         # Snapshot before publishing Recording: edits and other shortcuts
         # cannot replace the format of a recording already in progress.
-        self._meeting_asr = meeting_asr
-        self._meeting_mode = meeting_mode
+        self._capture.meeting_asr = meeting_asr
+        self._capture.meeting_mode = meeting_mode
         # Start the asynchronous echo reference at the live microphone,
         # after any saved prefix and before playing our own audio.
         echo_capture_active = (
@@ -882,12 +823,12 @@ class TranscriptionRuntime:
         )
         # Signal a successful mic open before job setup or the preview can show.
         self._recording_cue("start", settings)
-        self._recording_profile = profile
-        self._profile_settings = settings if profile else None
+        self._capture.recording_profile = profile
+        self._capture.profile_settings = settings if profile else None
         # Before the preview and early decoding, which read its
         # recognition context, and so the focus capture runs while the
         # user speaks.
-        self._job = self._begin_job(
+        self._capture.job = self._begin_job(
             mode, settings, selection,
             action_id=action.id if action is not None else "",
             source=source,
@@ -896,25 +837,25 @@ class TranscriptionRuntime:
         )
         self._show_window_target(original)
         if original is not None:
-            self._job = dataclasses.replace(self._job, window_target=original)
-        self._auto_profiles = ()
-        self._standard_cleanup = (
+            self._capture.job = dataclasses.replace(self._capture.job, window_target=original)
+        self._capture.auto_profiles = ()
+        self._capture.standard_cleanup = (
             mode == JobMode.DICTATION and not profile and settings is not None
             and SettingsKey.TRANSCRIPT_CLEANUP_ENABLED.read(settings))
         if (mode == JobMode.DICTATION and not profile and route != "hotkey"
-                and event_catalog.user_started(source) and self._job.focus is not None):
+                and event_catalog.user_started(source) and self._capture.job.focus is not None):
             # Keep the start-of-recording rules even if Settings changes mid-sentence.
             if settings and SettingsKey.TRANSCRIPT_CLEANUP_ENABLED.read(settings):
-                self._auto_profiles = tuple(p for p in load_cleanup_profiles(settings) if p.targets)
-                if self._auto_profiles:
-                    self._profile_settings = settings
-                    self._resolve_auto_profile(self._job)
-                    profile = self._recording_profile
+                self._capture.auto_profiles = tuple(p for p in load_cleanup_profiles(settings) if p.targets)
+                if self._capture.auto_profiles:
+                    self._capture.profile_settings = settings
+                    self._resolve_auto_profile(self._capture.job)
+                    profile = self._capture.recording_profile
         self._prepare_backend(backend)
         # Publish before streaming can show the overlay, using the action
         # resolved for this capture rather than re-reading mutable settings.
         destination = _recording_destination(action, mode)
-        if profile and self._auto_profiles:
+        if profile and self._capture.auto_profiles:
             destination = profile.name
         if meeting_mode:
             destination = f"Quick Record · {meeting_mode.title()}"
@@ -933,13 +874,13 @@ class TranscriptionRuntime:
                 # never as one recording, so early windows would be wasted.
                 # When echo cancellation is active, the saved WAV is cleaned
                 # after stop, so early raw-mic windows would not match it.
-                self._incremental.start(self.controller, recognition=self._job.recognition, **gate)
+                self._capture.incremental.start(self.controller, recognition=self._capture.job.recognition, **gate)
         self.controller.recording_state_changed.emit(True)
         publish_event(
-            event_catalog.RECORDING_STARTED, event_catalog.recording_started(self._job)
+            event_catalog.RECORDING_STARTED, event_catalog.recording_started(self._capture.job)
         )
         with self._job_lock:
-            self._previewing = self._job
+            self._capture.previewing = self._capture.job
         self._show_listening(mode, action, profile)
         # Auto-paste copies the user's clipboard so it can put it back.
         # Take that copy while the user speaks instead of in front of the
@@ -971,7 +912,9 @@ class TranscriptionRuntime:
             target=backend.prepare_for_transcription, name="engine-prepare", daemon=True,
         ).start()
 
-    def _reserve_remote_recording(self, recording: _RemoteRecording) -> None:
+    def _reserve_remote_recording(
+        self, recording: RemoteRecording, context: JobContext,
+    ) -> None:
         # A delayed worker must never replace a newer capture's reservation.
         # Only these workers take this lock, never a shortcut or the Qt thread.
         with self._reservation_lock:
@@ -983,13 +926,14 @@ class TranscriptionRuntime:
                 recording.error = str(exc) or "The remote speech host did not respond"
                 recording.ready.set()
                 with self._capture_lock:
-                    if self._remote_recording is recording and not self.has_active_job:
+                    stopped = self.has_active_job and self._work is context
+                    if context.remote_recording is recording and not stopped:
                         message = f"{recording.error} — recording locally"
                         self.controller.status_update.emit(message)
                         self._notify(message)
                 return
             with self._job_lock:
-                if self._remote_recording is recording:
+                if context.remote_recording is recording:
                     recording.recording_id = recording_id
                     recording.ready.set()
                     return
@@ -997,12 +941,15 @@ class TranscriptionRuntime:
             if recording_id:
                 recording.backend.release_recording(recording_id)
 
-    def _release_remote_recording(self, *, pending_only: bool = False) -> None:
+    def _release_remote_recording(
+        self, context: Optional[JobContext] = None, *, pending_only: bool = False,
+    ) -> None:
+        context = context or self._capture
         with self._job_lock:
-            recording = self._remote_recording
+            recording = context.remote_recording
             if recording is None or (pending_only and recording.ready.is_set()):
                 return
-            self._remote_recording = None
+            context.remote_recording = None
             recording.ready.set()  # wake any worker waiting on a canceled start
         if recording.recording_id:
             recording.backend.release_recording(recording.recording_id)
@@ -1039,23 +986,24 @@ class TranscriptionRuntime:
         Standard cleanup counts once it is certain: not while an app's own
         profile or a spoken action may still take the words.
         """
-        if self._recording_profile is not None:
-            return self._recording_profile
-        job = self._job
-        if (self._standard_cleanup and not self._auto_profiles
+        if self._capture.recording_profile is not None:
+            return self._capture.recording_profile
+        job = self._capture.job
+        if (self._capture.standard_cleanup and not self._capture.auto_profiles
                 and job is not None and not job.route):
             return STANDARD_CLEANUP
         return None
 
-    def _resolve_auto_profile(self, job) -> None:
-        if job is None or not self._auto_profiles or self._recording_profile:
+    def _resolve_auto_profile(self, job, context: Optional[JobContext] = None) -> None:
+        context = context or self._capture
+        if job is None or not context.auto_profiles or context.recording_profile:
             return
         snapshot = job.snapshot()
         if snapshot is not None:
-            self._recording_profile = automatic_profile(self._auto_profiles, snapshot.identity)
-            if self._recording_profile is None:
-                self._profile_settings = None
-                self._auto_profiles = ()
+            context.recording_profile = automatic_profile(context.auto_profiles, snapshot.identity)
+            if context.recording_profile is None:
+                context.profile_settings = None
+                context.auto_profiles = ()
 
     def _recording_format(self, profile_id: str, mode: str, action_id: str, route: str, source: str):
         """``(action, settings, profile, route)`` for a new recording, or None after saying why not."""
@@ -1091,7 +1039,7 @@ class TranscriptionRuntime:
     def _recording_cue(self, cue: str, settings: dict | None = None) -> None:
         """Optional feedback must never interrupt capture, cancellation or delivery."""
         # Meeting Mode captures system audio, including our own sounds.
-        if self._play_cue is None or self._meeting_mode or getattr(self.controller, "_shutting_down", False) is True:
+        if self._play_cue is None or self._capture.meeting_mode or getattr(self.controller, "_shutting_down", False) is True:
             return
         try:
             key = SettingsKey.RECORDING_SOUNDS
@@ -1109,9 +1057,9 @@ class TranscriptionRuntime:
         elif action is not None:
             self.controller.overlay_state_update.emit(OverlayState.RECORDING)
             self.controller.status_update.emit(f"{action.name} · Listening...")
-        elif self._meeting_mode:
+        elif self._capture.meeting_mode:
             self.controller.overlay_state_update.emit(OverlayState.RECORDING)
-            self.controller.status_update.emit(f"Quick Record · {self._meeting_mode.title()}…")
+            self.controller.status_update.emit(f"Quick Record · {self._capture.meeting_mode.title()}…")
         elif mode == JobMode.WALKTHROUGH:
             self.controller.overlay_state_update.emit(OverlayState.WALKTHROUGH_RECORDING)
             self.controller.status_update.emit(f"{WALKTHROUGH_LABEL} · Recording...")
@@ -1122,7 +1070,7 @@ class TranscriptionRuntime:
             )
 
     def _report_start_failure(self) -> None:
-        self._job = None
+        self._capture.job = None
         reason = getattr(
             self.controller.recorder, "last_start_error", None
         ) or "Could not open the audio stream"
@@ -1153,7 +1101,7 @@ class TranscriptionRuntime:
             logger.info("Stop ignored: this recording was canceled")
             return
         with self._job_lock:
-            walkthrough = self._walkthrough
+            walkthrough = self._capture.walkthrough
         if walkthrough is not None:
             # No screenshot may land after the audio it belongs in has ended.
             walkthrough.close()
@@ -1183,11 +1131,11 @@ class TranscriptionRuntime:
         # Where the paste will land: read now, while the recording is
         # transcribed, not when the user began speaking.
         # Text read from another window must not shape a paste into the original.
-        job = self._job
+        job = self._capture.job
         if (job is not None and job.window_target is not None and job.reads_caret
                 and not window_target.is_foreground(job.window_target)):
-            self._job = dataclasses.replace(job, reads_caret=False)
-        self._job = dictation_pipeline.read_caret(self._job)
+            self._capture.job = dataclasses.replace(job, reads_caret=False)
+        self._capture.job = dictation_pipeline.read_caret(self._capture.job)
         # Keep stop_to_result_s comparable with previous reports. The new
         # stop_to_paste_s includes the stop handler and caret lookup, too.
         processing_at = time.monotonic()
@@ -1199,17 +1147,17 @@ class TranscriptionRuntime:
         self._end_preview()
         publish_event(
             event_catalog.RECORDING_STOPPED,
-            event_catalog.recording_stopped(self._job, duration),
+            event_catalog.recording_stopped(self._capture.job, duration),
         )
 
         # Reserve the workflow before post-roll/save work.  Once the recorder
         # flips to inactive, an upload can arrive from another UI thread; a
         # late claim would let it take the slot and could make this path clear
         # or overwrite that upload's metadata on an error.
-        if not self._claim_job(self._job):
+        if not self._claim_job(self._capture.job):
             # Nothing will transcribe it, so for listeners it ends here.
             publish_event(
-                event_catalog.RECORDING_CANCELED, event_catalog.recording_canceled(self._job)
+                event_catalog.RECORDING_CANCELED, event_catalog.recording_canceled(self._capture.job)
             )
             self._forget_recording()
             self._report_busy("processing this recording")
@@ -1217,7 +1165,7 @@ class TranscriptionRuntime:
             return
 
         # Only a successful claim may install timings for the worker's result.
-        self._stop_timing = _StopTiming(requested_at, processing_at)
+        self._work.stop_timing = StopTiming(requested_at, processing_at)
         # Everything left is blocking: capture keeps running for
         # POST_ROLL_MS after the stop request, so waiting it out here would
         # freeze the Qt thread for over a second — exactly while the
@@ -1243,24 +1191,24 @@ class TranscriptionRuntime:
                 )
             finally:
                 echo_reference = self._stop_echo_capture(
-                    discard=self._cancel_requested.is_set()
+                    self._work, discard=self._work.cancel_requested.is_set()
                 )
                 # The window preview stops without decoding its unfinished
                 # window, so the final decode starts at once; that window is
                 # decoded only if the transcript comes back empty (see
                 # _complete_preview_fallback). A native stream still flushes
                 # here, which can block, so this stays off Qt.
-                if not self._meeting_mode:
+                if not self._work.meeting_mode:
                     self._state.streaming_text = (
                         self.controller.streaming_runtime.stop_streaming_session()
                     )
-                if not self._meeting_mode and echo_reference is None:
-                    self._incremental.keep_stream_final(
+                if not self._work.meeting_mode and echo_reference is None:
+                    self._work.incremental.keep_stream_final(
                         self.controller.streaming_runtime.finished_stream(),
                         self.controller.recorder.get_recording_duration(),
                     )
 
-            if self._cancel_requested.is_set():
+            if self._work.cancel_requested.is_set():
                 # Cancel landed during post-roll: _cancel_recording discarded
                 # the capture, and transcribing what is left would paste audio
                 # the user had just thrown away.
@@ -1280,7 +1228,7 @@ class TranscriptionRuntime:
             # A partial capture or an unavailable engine can end this job before
             # decoding starts. Keep the WAV with the screenshots first.
             with self._job_lock:
-                walkthrough = self._walkthrough
+                walkthrough = self._work.walkthrough
             if walkthrough is not None:
                 try:
                     walkthrough.preserve_audio(config.RECORDED_AUDIO_FILE)
@@ -1291,8 +1239,8 @@ class TranscriptionRuntime:
             )
             self._state.file_size = file_size
             # Linux resolves the foreground window asynchronously.
-            self._resolve_auto_profile(self._active_job)
-            self._state.source_name = self._recording_source_name(self._active_job)
+            self._resolve_auto_profile(self._work.active_job, self._work)
+            self._state.source_name = self._recording_source_name(self._work.active_job)
 
             capture_error = getattr(self.controller.recorder, 'last_capture_error', None)
             if isinstance(capture_error, str) and capture_error:
@@ -1301,10 +1249,10 @@ class TranscriptionRuntime:
 
             # A short capture can finish before its host replies. Keep the
             # saved WAV for the usual History retry if the host refused it.
-            recording = self._remote_recording
+            recording = self._work.remote_recording
             if recording is not None:
                 recording.ready.wait()
-            if self._cancel_requested.is_set():
+            if self._work.cancel_requested.is_set():
                 # Cancel landed while the preview stopped or the WAV saved,
                 # when no engine was running for _cancel to interrupt.
                 self._abandon_canceled_job("before transcription")
@@ -1374,21 +1322,21 @@ class TranscriptionRuntime:
         if job is not None and job.mode == JobMode.WALKTHROUGH:
             return WALKTHROUGH_LABEL
         # Standard cleanup reads the same however it was started.
-        if self._recording_profile and not is_standard_cleanup(self._recording_profile):
-            return f"Quick Record · {self._recording_profile.name}"
+        if self._work.recording_profile and not is_standard_cleanup(self._work.recording_profile):
+            return f"Quick Record · {self._work.recording_profile.name}"
         return "Quick Record"
 
     def _run_transcription_job(self, audio_path: str) -> None:
         """Start a recording's final pass or a History retry on a worker."""
         try:
             self._raise_if_canceled()
-            job = self._active_job
+            job = self._work.active_job
             backend = self.controller.current_backend
             if (backend is not None and getattr(backend, "is_remote", False) is True
                     and not backend.is_available()
                     and (job is None or job.mode == JobMode.DICTATION)):
                 self._retry_remote_for_recording(backend)
-            elif self._meeting_asr is None:
+            elif self._work.meeting_asr is None:
                 self._require_backend_ready()
             self._raise_if_canceled()
             self.transcribe_audio_file(audio_path)
@@ -1398,8 +1346,8 @@ class TranscriptionRuntime:
 
     def _prepare_recording_retry(self) -> None:
         # Focus may move while we wait. Leave recovered text ready to copy.
-        if self._deliver_to_clipboard:
-            self._deliver_to_clipboard = False
+        if self._work.deliver_to_clipboard:
+            self._work.deliver_to_clipboard = False
             self.controller.ui_controller.discard_clipboard_prefetch()
 
     def _retry_remote_for_recording(self, backend) -> None:
@@ -1410,7 +1358,7 @@ class TranscriptionRuntime:
         deadline = time.monotonic() + REMOTE_RECOVERY_WAIT_S
         attempts = 0
         for delay in REMOTE_RECOVERY_DELAYS_S:
-            self._cancel_requested.wait(min(delay, max(0.0, deadline - time.monotonic())))
+            self._work.cancel_requested.wait(min(delay, max(0.0, deadline - time.monotonic())))
             self._raise_if_canceled()
             if backend.is_available():
                 return
@@ -1432,7 +1380,7 @@ class TranscriptionRuntime:
             if backend.is_available():
                 return
         if not backend.is_available():
-            self._remote_retry_exhausted = True
+            self._work.remote_retry_exhausted = True
             count = f"{attempts} reconnect attempt{'s' if attempts != 1 else ''}"
             raise EngineNotReadyError(
                 f"Remote engine unavailable after {count}. {backend.device_info}"
@@ -1470,21 +1418,29 @@ class TranscriptionRuntime:
         discarded = capturing and recorder.capture_canceled is True
         recording = capturing and not discarded
         logger.info(f"Cancel called. Recording: {recording}")
+        # A recording with a job and context of its own is not the slot's job:
+        # a Cancel aimed at it leaves that job running. A stopped capture that
+        # is only in its post-roll is the slot's job already.
+        separate = (recording and self._capture is not self._work
+                    and self._capture.job is not None)
+        target = self._capture if separate else self._work
         with self._job_lock:
             # Under the lock _settle reads it with: a job either sees this
             # cancel before it delivers, or was already settled.
-            working = self._job_active and (not self._saving or self._has_pending_retries())
-            repeat = working and self._cancel_requested.is_set()
+            working = (not separate and self._job_active
+                       and (not self._work.saving or self._has_pending_retries()))
+            repeat = working and self._work.cancel_requested.is_set()
             if working:
                 # A stop's post-roll, the worker, filters, routing and
                 # cleanup each look at it.
-                self._cancel_requested.set()
-            job = self._active_job if self._job_active else self._job
-            live_recording = self._job is not None
+                self._work.cancel_requested.set()
+            job = (self._work.active_job if self._job_active and not separate
+                   else self._capture.job)
+            live_recording = target.job is not None
         if repeat or (discarded and not working):
             return True  # the first Cancel is already stopping it
-        self._cancel_started_at = time.monotonic() if recording or working else 0.0
-        if self._cancel_started_at:
+        target.cancel_started_at = time.monotonic() if recording or working else 0.0
+        if target.cancel_started_at:
             if live_recording:
                 self._recording_cue("cancel")
             self._end_preview()
@@ -1496,6 +1452,9 @@ class TranscriptionRuntime:
                         if job is not None and job.mode == JobMode.WALKTHROUGH
                         else OverlayState.CANCELING)
         if recording:
+            if working:
+                # Its post-roll may be waiting on the host's reply.
+                self._release_remote_recording(self._work, pending_only=True)
             self._cancel_recording(cancel_state)
             return True
         if self.controller.current_backend and self.controller.current_backend.is_transcribing:
@@ -1504,7 +1463,7 @@ class TranscriptionRuntime:
         if working:
             # The mic can already be closed while the preview and final
             # pass are waiting for permission to send their first audio.
-            self._release_remote_recording(pending_only=True)
+            self._release_remote_recording(self._work, pending_only=True)
             self.controller.overlay_state_update.emit(cancel_state)
             self.controller.status_update.emit("Canceled")
         return working
@@ -1512,7 +1471,7 @@ class TranscriptionRuntime:
     def _cancel_recording(self, cancel_state: OverlayState) -> None:
         self.controller.streaming_runtime.cancel_streaming_session()
         self._discard_echo_capture()
-        self._incremental.discard()
+        self._capture.incremental.discard()
         # Listeners can't yet read the cancel from the recorder: a walkthrough
         # must drop, not keep, a screenshot still being drawn.
         self.canceling_recording = True
@@ -1527,10 +1486,13 @@ class TranscriptionRuntime:
         self.controller.overlay_state_update.emit(cancel_state)
         self.controller.status_update.emit("Recording canceled")
         logger.info("Recording canceled")
-        if not self.has_active_job and self._cancel_started_at:
+        # A recording that is the slot's job too is timed when that job ends.
+        recording = self._capture
+        if ((recording is not self._work or not self.has_active_job)
+                and recording.cancel_started_at):
             from services.system.diagnostics import record_metrics
-            record_metrics(cancel_s=time.monotonic() - self._cancel_started_at)
-            self._cancel_started_at = 0.0
+            record_metrics(cancel_s=time.monotonic() - recording.cancel_started_at)
+            recording.cancel_started_at = 0.0
 
     def _cancel_transcription(self, cancel_state: OverlayState) -> None:
         backend = self.controller.current_backend
@@ -1553,7 +1515,7 @@ class TranscriptionRuntime:
         if not self._claim_job(require_idle_recorder=True):
             self._report_busy("retrying recordings")
             return
-        self._forget_recording()
+        self._forget_recording(self._work)
         self._clear_pending_audio_metadata()
         self._retry_batch = _RetryBatch(tuple(dict.fromkeys(entry_ids)))
         self._submit_next_retry(self._retry_batch)
@@ -1561,8 +1523,8 @@ class TranscriptionRuntime:
     def _submit_next_retry(self, batch: _RetryBatch) -> None:
         entry_id = batch.entry_ids[batch.position]
         batch.position += 1
-        self._deliver_to_clipboard = False
-        self._retranscription = True
+        self._work.deliver_to_clipboard = False
+        self._work.retranscription = True
         self.controller.ui_controller.set_retry_progress(batch.position, len(batch.entry_ids))
         self.controller.overlay_state_update.emit(OverlayState.PROCESSING)
         self.controller.status_update.emit(
@@ -1590,7 +1552,7 @@ class TranscriptionRuntime:
             self._state.file_size = os.path.getsize(path)
             self._state.audio_duration = failed.audio_duration
             self._state.source_name = failed.source_name
-            self._retry_entry_id = failed.id
+            self._work.retry_entry_id = failed.id
         except Exception as exc:
             self.controller.transcription_failed.emit(str(exc))
             return
@@ -1616,10 +1578,10 @@ class TranscriptionRuntime:
         if not self._claim_job(require_idle_recorder=True):
             self._report_busy("re-transcribing audio")
             return
-        self._forget_recording()
+        self._forget_recording(self._work)
 
         logger.info("Re-transcribing audio file: %s", audio_path)
-        self._retranscription = True
+        self._work.retranscription = True
         self._state.audio_path = None
         self._state.source_name = os.path.basename(audio_path)
         self.controller.overlay_state_update.emit(OverlayState.PROCESSING)
@@ -1630,9 +1592,9 @@ class TranscriptionRuntime:
             self._state.file_size = os.path.getsize(audio_path)
             self._state.audio_duration = failed.audio_duration if failed else None
             if failed:
-                self._retry_entry_id = failed.id
+                self._work.retry_entry_id = failed.id
                 self._state.source_name = failed.source_name
-                self._deliver_to_clipboard = False
+                self._work.deliver_to_clipboard = False
                 self.controller.executor.submit(self._run_transcription_job, audio_path)
             else:
                 self._submit_transcription_job(audio_path)
@@ -1666,10 +1628,10 @@ class TranscriptionRuntime:
         job = self._begin_job(JobMode.WALKTHROUGH, None, "")
         if not self._claim_job(job, require_idle_recorder=True):
             return self._report_busy("recovering a walkthrough")
-        self._forget_recording()
+        self._forget_recording(self._work)
         with self._job_lock:
-            self._walkthrough = session
-        self._deliver_to_clipboard = True
+            self._work.walkthrough = session
+        self._work.deliver_to_clipboard = True
         self._state.audio_path = None
         self._state.audio_duration = duration
         self._state.file_size = file_size
@@ -1705,11 +1667,11 @@ class TranscriptionRuntime:
         if not self._claim_job(require_idle_recorder=True):
             self._report_busy("uploading audio")
             return
-        self._forget_recording()
+        self._forget_recording(self._work)
         self._use_upload_profile(profile_id)
 
         logger.info(f"Processing uploaded audio file: {audio_path}")
-        self._deliver_to_clipboard = False
+        self._work.deliver_to_clipboard = False
         self._state.audio_path = None
         self._state.source_name = os.path.basename(audio_path)
         self.controller.overlay_state_update.emit(OverlayState.PROCESSING)
@@ -1726,7 +1688,7 @@ class TranscriptionRuntime:
     def _use_upload_profile(self, profile_id: str) -> None:
         """Format the upload that just claimed the job with a profile, if one was picked."""
         if profile_id:
-            self._recording_profile = recording_profile(
+            self._work.recording_profile = recording_profile(
                 settings_manager.load_all_settings(), profile_id
             )
 
@@ -1766,11 +1728,11 @@ class TranscriptionRuntime:
         if not self._claim_job(require_idle_recorder=True):
             self._report_busy("uploading audio")
             return
-        self._forget_recording()
+        self._forget_recording(self._work)
         self._use_upload_profile(request.profile_id)
 
         logger.info("Processing %d uploaded audio files", len(request.items))
-        self._deliver_to_clipboard = False
+        self._work.deliver_to_clipboard = False
         # Batches carry their metadata in the request and result objects; the
         # one-shot _pending_* slots stay empty so nothing stale leaks into a
         # later single-file job.
@@ -1795,7 +1757,7 @@ class TranscriptionRuntime:
         canceled = False
         try:
             for position, item in enumerate(request.items, start=1):
-                if self._cancel_requested.is_set():
+                if self._work.cancel_requested.is_set():
                     canceled = True
                     break
                 self.controller.batch_progress.emit(
@@ -1806,7 +1768,7 @@ class TranscriptionRuntime:
                 try:
                     raw = self._transcribe_path(item.audio_path)
                 except Exception as exc:
-                    if self._cancel_requested.is_set():
+                    if self._work.cancel_requested.is_set():
                         canceled = True
                         break
                     if request.combine:
@@ -1888,7 +1850,7 @@ class TranscriptionRuntime:
                     combined_raw_text=raw_text,
                     combined_cleanup_provider=info.provider if info else None,
                     combined_cleanup_model=info.model if info else None,
-                    cleanup_error=self._last_cleanup_failure,
+                    cleanup_error=self._work.last_cleanup_failure,
                     total_elapsed_s=total_elapsed,
                     transcription_time_s=total_transcription_time,
                     cleanup_time_s=combined_cleanup_elapsed,
@@ -1946,7 +1908,7 @@ class TranscriptionRuntime:
     def report_decode_position(self, fraction: float) -> None:
         """How far the current work stage is: echo removal while Processing,
         then the backend's ``on_position`` while it transcribes."""
-        job = self._active_job
+        job = self._work.active_job
         # A walkthrough decodes one section at a time, so a section's own
         # position would run the bar back and forth. Uploads and
         # retranscriptions hold the slot without a job.
@@ -1958,7 +1920,7 @@ class TranscriptionRuntime:
         self, message: str, transcribing: bool = False
     ) -> None:
         """A backend's step inside ``transcribe`` (its ``on_progress``)."""
-        job = self._active_job
+        job = self._work.active_job
         if transcribing and (job is None or job.mode != JobMode.WALKTHROUGH):
             self.controller.overlay_state_update.emit(OverlayState.TRANSCRIBING)
         self.controller.status_update.emit(message)
@@ -2089,20 +2051,20 @@ class TranscriptionRuntime:
                 by default the one the recording started with. Routed and
                 API-run actions choose theirs after the recording.
         """
-        self._last_cleanup_failure = None
-        self._delivery_html = ""
-        self._spoken_text = ""
-        self._stats_counts = {}
-        job = self._active_job
+        self._work.last_cleanup_failure = None
+        self._work.delivery_html = ""
+        self._work.spoken_text = ""
+        self._work.stats_counts = {}
+        job = self._work.active_job
         if profile is _RECORDING_PROFILE:
-            profile = self._recording_profile
+            profile = self._work.recording_profile
             # A recording's profile keeps the settings it started with.
-            settings = self._profile_settings if profile else None
+            settings = self._work.profile_settings if profile else None
             if settings is None:
                 settings = settings_manager.load_all_settings()
         else:
             settings = settings_manager.load_all_settings()
-        self._formatting_profile = profile
+        self._work.formatting_profile = profile
         # Standard cleanup asked for by name runs even with the switch off, but
         # everything after that treats it as what it is: no profile.
         asked = profile is not None
@@ -2116,8 +2078,8 @@ class TranscriptionRuntime:
             raw, job, settings,
             read_clipboard=lambda: self.controller.ui_controller.snippet_clipboard_text(),
         )
-        self._spoken_text = prepared.text
-        self._stats_counts = dictation_pipeline.stats_counts(prepared)
+        self._work.spoken_text = prepared.text
+        self._work.stats_counts = dictation_pipeline.stats_counts(prepared)
         enabled = asked or SettingsKey.TRANSCRIPT_CLEANUP_ENABLED.read(settings)
         if not enabled or prepared.skip_cleanup:
             return self._finish_without_cleanup(prepared)
@@ -2133,7 +2095,7 @@ class TranscriptionRuntime:
             logger.warning(
                 "Transcript cleanup enabled but unavailable; using raw text"
             )
-            self._last_cleanup_failure = "cleanup unavailable"
+            self._work.last_cleanup_failure = "cleanup unavailable"
             return self._finish_without_cleanup(prepared)
 
         if job is None or job.mode != JobMode.WALKTHROUGH:
@@ -2163,14 +2125,14 @@ class TranscriptionRuntime:
         # bypass the real cleanup() and never touch last_error.
         cleaned = self._transcript_cleanup.last_error is None or fixed != cleanup_input
         if not cleaned:
-            self._last_cleanup_failure = (
+            self._work.last_cleanup_failure = (
                 self._transcript_cleanup.last_error or "cleanup failed"
             )
         finished = dictation_pipeline.finish_text(fixed, prepared)
-        self._delivery_html = finished.html
+        self._work.delivery_html = finished.html
         if not finished.ok:
             # The cleanup dropped a snippet, so its output is not used.
-            self._last_cleanup_failure = "snippet placeholder lost"
+            self._work.last_cleanup_failure = "snippet placeholder lost"
             return finished.text, None, None
         info = (
             CleanupInfo(
@@ -2191,11 +2153,11 @@ class TranscriptionRuntime:
     ) -> tuple[str, None, None]:
         """The prepared text with its snippets expanded, as no AI ran."""
         finished = dictation_pipeline.finish_text(prepared.cleanup_input, prepared)
-        self._delivery_html = finished.html
+        self._work.delivery_html = finished.html
         return finished.text, None, None
 
     def transcribe_audio_file(self, audio_path: str) -> None:
-        job = self._active_job
+        job = self._work.active_job
         try:
             self._raise_if_canceled()
             if self._state.file_size is None:
@@ -2228,10 +2190,16 @@ class TranscriptionRuntime:
             # The language may have been switched since the recording
             # started; history and stats record the one decoded with.
             with self._job_lock:
-                if self._active_job is job:
+                if self._work.active_job is job:
                     job = dataclasses.replace(job, recognition=recognition)
-                    self._active_job = job
+                    self._work.active_job = job
         return job, recognition
+
+    def _cancel_option(self, backend) -> dict:
+        """What ties a ``transcribe`` call to this job's cancel, if it can."""
+        if getattr(backend, "supports_cancel_event", False) is True:
+            return {"cancel": self._work.cancel_requested}
+        return {}
 
     def _timed_decode(self, backend, decode):
         """``decode()``'s result, with its time kept for the stats line."""
@@ -2251,9 +2219,9 @@ class TranscriptionRuntime:
     def _decode_audio(self, backend, audio_path: str, recognition, job) -> str:
         """Only retry speech recognition, before cleanup or delivery can run."""
         def decode():
-            if self._meeting_asr is not None:
-                return self._meeting_asr.transcribe_dictation(
-                    audio_path, recognition, self._cancel_requested,
+            if self._work.meeting_asr is not None:
+                return self._work.meeting_asr.transcribe_dictation(
+                    audio_path, recognition, self._work.cancel_requested,
                 )
             options = {}
             if getattr(backend, "supports_word_timestamps", False) is True:
@@ -2261,10 +2229,11 @@ class TranscriptionRuntime:
 
                 if filters.wants_word_timestamps(job, settings_manager.load_all_settings()):
                     options["word_timestamps"] = True
+            options.update(self._cancel_option(backend))
             return recognition_context.transcribe(
-                self._incremental, backend, audio_path, recognition, **options)
+                self._work.incremental, backend, audio_path, recognition, **options)
 
-        has_saved_audio = self._state.audio_path or self._retry_entry_id
+        has_saved_audio = self._state.audio_path or self._work.retry_entry_id
         if not has_saved_audio or (job is not None and job.mode != JobMode.DICTATION):
             return self._timed_decode(backend, decode)
 
@@ -2282,7 +2251,7 @@ class TranscriptionRuntime:
             progress = f"Retrying transcription ({attempt}/{len(delays)})..."
             self.controller.transcription_retry_progress.emit(progress)
             self.controller.status_update.emit(progress)
-            self._cancel_requested.wait(delay)
+            self._work.cancel_requested.wait(delay)
             self._raise_if_canceled()
             if getattr(backend, "is_remote", False) is True and not backend.is_available():
                 self._retry_remote_for_recording(backend)
@@ -2294,7 +2263,7 @@ class TranscriptionRuntime:
     def _decode_and_complete(self, backend, audio_path: str, recognition, job):
         """Decode one recording or file and finish its text; ``(text, raw_text, info)``."""
         raw = self._decode_audio(backend, audio_path, recognition, job)
-        if not self._meeting_mode:
+        if not self._work.meeting_mode:
             self._complete_preview_fallback(audio_path, raw)
         self._raise_if_canceled()
         if job is not None and job.mode in (JobMode.COMMAND, JobMode.TRANSFORM):
@@ -2315,19 +2284,20 @@ class TranscriptionRuntime:
         from services.walkthrough import finish
 
         with self._job_lock:
-            session = self._walkthrough
+            session = self._work.walkthrough
         if session is None:
             raise RuntimeError("The walkthrough's screenshots are missing")
         board = session.storyboard()
         shots = list(board.shots)
         texts, notes = self._timed_decode(backend, lambda: finish.transcribe_sections(
             audio_path, board,
-            lambda path: str(recognition_context.transcribe(self._incremental, backend, path, recognition)),
+            lambda path: str(recognition_context.transcribe(
+                self._work.incremental, backend, path, recognition, **self._cancel_option(backend))),
             before_each=self._report_section,
         ))
         self._raise_if_canceled()
         cleaned, raws, info = self._clean_sections(texts)
-        self._stats_counts = {"shots": len(shots)}
+        self._work.stats_counts = {"shots": len(shots)}
         self._raise_if_canceled()
         if not shots and not any((text or "").strip() for text in cleaned):
             # Nothing was said and nothing was kept: no document to write.
@@ -2511,7 +2481,7 @@ class TranscriptionRuntime:
         if final is None or final == fixed:
             return fixed, raw_text, info
         # The rich-text version no longer matches the words.
-        self._delivery_html = ""
+        self._work.delivery_html = ""
         return final, (raw_text if raw_text is not None else fixed), info
 
     def _filter_and_route(self, raw: str, job, settings):
@@ -2525,7 +2495,7 @@ class TranscriptionRuntime:
         from services.automation.filters import StageRun
         from services.automation.models import BEFORE_CLEANUP
 
-        before = StageRun(BEFORE_CLEANUP, settings, cancel=self._cancel_requested)
+        before = StageRun(BEFORE_CLEANUP, settings, cancel=self._work.cancel_requested)
         job, text = self._filtered(before.saved, raw, job)
         if text is None:
             return job, None
@@ -2539,7 +2509,7 @@ class TranscriptionRuntime:
         took over delivery (see ``_filtered``)."""
         from services.automation import filters
 
-        cancel = self._cancel_requested
+        cancel = self._work.cancel_requested
         return self._filtered(
             lambda text, job: filters.apply(stage, text, job, settings, cancel=cancel),
             text, job,
@@ -2565,13 +2535,13 @@ class TranscriptionRuntime:
         emptied = bool((text or "").strip()) and not filtered.strip()
         if outcome.canceled or emptied:
             with self._job_lock:
-                self._filter_canceled = True
+                self._work.filter_canceled = True
             return job, None
         if outcome.program_changed:
             changed = dataclasses.replace(job, changed_by_program=True)
             with self._job_lock:
-                if self._active_job is job:
-                    self._active_job = changed
+                if self._work.active_job is job:
+                    self._work.active_job = changed
             job = changed
         return job, filtered
 
@@ -2585,7 +2555,7 @@ class TranscriptionRuntime:
         from services.actions.model import find_action
 
         try:
-            decision = routing.decide(text, job, settings, cancel=self._cancel_requested)
+            decision = routing.decide(text, job, settings, cancel=self._work.cancel_requested)
         except Exception as exc:
             # Type only: the judge's error may quote the dictated text.
             logger.warning("Spoken routing failed (%s); pasting the dictation",
@@ -2593,7 +2563,7 @@ class TranscriptionRuntime:
             decision = None
         if decision is not None and decision.failure:
             with self._job_lock:
-                self._route_failed = True
+                self._work.route_failed = True
             return job, text
         if decision is None:
             return job, text
@@ -2604,8 +2574,8 @@ class TranscriptionRuntime:
             job, mode=JobMode.ACTION, action_id=action.id, routed=True
         )
         with self._job_lock:
-            if self._active_job is job:
-                self._active_job = routed
+            if self._work.active_job is job:
+                self._work.active_job = routed
         self._state.source_name = f"Action · {action.name}"
         payload = decision.payload if (decision.payload or "").strip() else text
         return routed, payload
@@ -2625,12 +2595,12 @@ class TranscriptionRuntime:
             return self._maybe_cleanup_transcript(text, profile=None)
         if action.shaping == SHAPING_RAW:
             prepared = dictation_pipeline.prepare_text(text, job, settings)
-            self._spoken_text = prepared.text
-            self._stats_counts = dictation_pipeline.stats_counts(prepared)
+            self._work.spoken_text = prepared.text
+            self._work.stats_counts = dictation_pipeline.stats_counts(prepared)
             return self._finish_without_cleanup(prepared)
         profile_id = action.profile_id()
         if profile_id:
-            recorded = self._recording_profile
+            recorded = self._work.recording_profile
             if recorded is not None and recorded.id == profile_id:
                 return self._maybe_cleanup_transcript(text)
             return self._maybe_cleanup_transcript(
@@ -2644,7 +2614,7 @@ class TranscriptionRuntime:
 
         transform = find_transform(settings, transform_id)
         if transform is None:
-            self._shaping_notice = (
+            self._work.shaping_notice = (
                 "This action's transform no longer exists — sent your cleaned words"
             )
             return fixed, raw_text, info
@@ -2660,9 +2630,9 @@ class TranscriptionRuntime:
                 "An action's transform couldn't run (%s); sending the cleaned words",
                 type(exc).__name__,
             )
-            self._shaping_notice = f"{transform.name} couldn't run — sent your cleaned words"
+            self._work.shaping_notice = f"{transform.name} couldn't run — sent your cleaned words"
             return fixed, raw_text, info
-        self._delivery_html = ""
+        self._work.delivery_html = ""
         return result, (raw_text if raw_text is not None else fixed), rewrite_info or info
 
     @staticmethod
@@ -2733,11 +2703,11 @@ class TranscriptionRuntime:
         dropped this way: any other job keeps its audio like a failure.
         """
         logger.info("Nothing to paste for this command or transform")
-        job = self._active_job
+        job = self._work.active_job
         if job is not None and job.mode == JobMode.COMMAND:
             self._drop_instruction_audio()
         with self._job_lock:
-            self._refused = True
+            self._work.refused = True
         self.controller.transcription_failed.emit(message)
 
     def _drop_instruction_audio(self) -> None:
@@ -2763,11 +2733,11 @@ class TranscriptionRuntime:
         logger.info("Dictation canceled %s; nothing transcribed", stage)
         publish_event(
             event_catalog.TRANSCRIPTION_FAILED,
-            event_catalog.transcription_failed(self._active_job, event_catalog.FAILURE_CANCELED),
+            event_catalog.transcription_failed(self._work.active_job, event_catalog.FAILURE_CANCELED),
         )
-        self._incremental.discard()
+        self._work.incremental.discard()
         self.controller.ui_controller.discard_clipboard_prefetch()
-        self._end_walkthrough(keep=False)
+        self._end_walkthrough(keep=False, context=self._work)
         self._clear_pending_audio_metadata()
         self._finish_job()
 
@@ -2782,7 +2752,7 @@ class TranscriptionRuntime:
         whatever has focus. The message matches the one an engine raises
         when canceled mid-decode, so both end the same way.
         """
-        if self._cancel_requested.is_set():
+        if self._work.cancel_requested.is_set():
             raise RuntimeError("Transcription canceled")
 
     def _complete_preview_fallback(self, audio_path: str, raw: str) -> None:
@@ -2794,7 +2764,7 @@ class TranscriptionRuntime:
         worker, for just that case. Uploads and retranscriptions never stopped
         a preview of their own; their _pending_audio_path is None.
         """
-        if (raw or "").strip() or self._cancel_requested.is_set():
+        if (raw or "").strip() or self._work.cancel_requested.is_set():
             return
         if self._state.audio_path != audio_path:
             return
@@ -2808,8 +2778,8 @@ class TranscriptionRuntime:
         raw_text: Optional[str] = None,
         cleanup_info: Optional[CleanupInfo] = None,
     ) -> None:
-        job = self._active_job
-        timing = self._stop_timing
+        job = self._work.active_job
+        timing = self._work.stop_timing
         if timing is not None:
             from services.system.diagnostics import record_metrics
             timing.result_at = time.monotonic()
@@ -2878,7 +2848,7 @@ class TranscriptionRuntime:
                 event_catalog.transcription_failed(job, event_catalog.FAILURE_NO_SPEECH),
             )
             status = EMPTY_PREVIEW_FALLBACK_MESSAGE if preview else EMPTY_ASR_MESSAGE
-            if self._retry_entry_id:
+            if self._work.retry_entry_id:
                 status += " — recording kept in History"
             self.controller.ui_controller.set_status(status)
             self._notify(status)
@@ -2904,7 +2874,7 @@ class TranscriptionRuntime:
                     cleanup_model=cleanup_info.model if cleanup_info else None,
                     source_name=source_name,
                     # Read by Stats only; history drops them.
-                    spoken_text=self._spoken_text or None,
+                    spoken_text=self._work.spoken_text or None,
                     stats_counts=self._entry_stats_counts(job),
         )
         # Only a recording's own WAV is dictated live; a re-transcription is
@@ -2923,18 +2893,18 @@ class TranscriptionRuntime:
 
         notice = self._delivery_notice()
         status_suffix = f" — {notice}" if notice else ""
-        if not self._deliver_to_clipboard:
-            status = "Transcript ready to copy" if live or self._retry_entry_id else "Ready"
+        if not self._work.deliver_to_clipboard:
+            status = "Transcript ready to copy" if live or self._work.retry_entry_id else "Ready"
             self.controller.ui_controller.set_status(status + status_suffix)
             if live:
                 self._notify("Transcript recovered. Ready to copy.", done=True)
             entry.update(context)
-            if self._retry_entry_id:
-                entry.update(retry_entry_id=self._retry_entry_id, entry_kind=dictation_pipeline.FILE_ENTRY_KIND)
+            if self._work.retry_entry_id:
+                entry.update(retry_entry_id=self._work.retry_entry_id, entry_kind=dictation_pipeline.FILE_ENTRY_KIND)
             self._queue_history([entry])
             return
         with self._job_lock:
-            filtered_out, self._filter_canceled = self._filter_canceled, False
+            filtered_out, self._work.filter_canceled = self._work.filter_canceled, False
         if filtered_out:
             self.controller.ui_controller.discard_clipboard_prefetch()
             self.controller.ui_controller.set_status(FILTER_CANCELED_MESSAGE)
@@ -2950,7 +2920,7 @@ class TranscriptionRuntime:
             entry.update(context)
             if job is not None and job.mode == JobMode.WALKTHROUGH:
                 with self._job_lock:
-                    session = self._walkthrough
+                    session = self._work.walkthrough
                 wt_result = session.result if session is not None else None
                 wt_num = getattr(wt_result, "number", None)
                 if type(wt_num) is int and wt_num >= 1:
@@ -2960,14 +2930,14 @@ class TranscriptionRuntime:
 
     def _delivery_notice(self) -> str:
         """Why the words delivered aren't the ones asked for, or ""; Qt thread."""
-        if self._shaping_notice:
-            return self._shaping_notice
-        profile = self._formatting_profile
-        if profile is not None and self._last_cleanup_failure:
+        if self._work.shaping_notice:
+            return self._work.shaping_notice
+        profile = self._work.formatting_profile
+        if profile is not None and self._work.last_cleanup_failure:
             what = profile.name if is_standard_cleanup(profile) else f"{profile.name} formatting"
             return (
                 f"{what} failed "
-                f"({self._last_cleanup_failure}); using raw transcript"
+                f"({self._work.last_cleanup_failure}); using raw transcript"
             )
         return ""
 
@@ -2986,7 +2956,7 @@ class TranscriptionRuntime:
             # The words belong to the action, not to the focused app, which
             # shows its own outcome with the notice.
             self.controller.action_runtime.deliver(
-                job, transcript, raw_text=before_cleanup, html=self._delivery_html,
+                job, transcript, raw_text=before_cleanup, html=self._work.delivery_html,
                 notice=notice,
             )
             return
@@ -3016,14 +2986,14 @@ class TranscriptionRuntime:
         pasted = self._apply_clipboard_and_paste(
             text,
             status_suffix=status_suffix,
-            html=dictation_pipeline.html_for_paste(self._delivery_html, transcript, job),
+            html=dictation_pipeline.html_for_paste(self._work.delivery_html, transcript, job),
             force_paste=forced,
             original=original,
         )
         if pasted:
             dictation_pipeline.after_paste(job, text, before_cleanup)
         with self._job_lock:
-            route_failed = self._route_failed
+            route_failed = self._work.route_failed
         if job is not None and job.route == "hotkey":
             # Route by voice pasted instead of routing; say why, since the
             # user asked for a route, not a paste. A dictation that only
@@ -3046,7 +3016,7 @@ class TranscriptionRuntime:
         text and History keeps them.
         """
         with self._job_lock:
-            session = self._walkthrough
+            session = self._work.walkthrough
         result = session.result if session is not None else None
         if result is None:
             error = session.document_error if session is not None else ""
@@ -3187,8 +3157,8 @@ class TranscriptionRuntime:
             show(text, done=done)
 
     def _entry_stats_counts(self, job) -> dict:
-        counts = dict(self._stats_counts)
-        if self._retranscription:
+        counts = dict(self._work.stats_counts)
+        if self._work.retranscription:
             counts["retranscription"] = True
         if job is not None and job.mode == JobMode.ACTION:
             try:
@@ -3204,7 +3174,7 @@ class TranscriptionRuntime:
     def _history_context(self, job, cleanup_info, *, live: bool) -> dict:
         """The context columns for this job's history entry; never raises."""
         try:
-            settings = self._profile_settings or settings_manager.load_all_settings()
+            settings = self._work.profile_settings or settings_manager.load_all_settings()
             return dictation_pipeline.history_fields(
                 job, cleanup_info, live=live, settings=settings
             )
@@ -3296,7 +3266,7 @@ class TranscriptionRuntime:
             if outcome.get('error'):
                 self.controller.ui_controller.set_status(outcome['error'])
             if outcome.get('notice'):
-                if self._remote_retry_exhausted:
+                if self._work.remote_retry_exhausted:
                     self.controller.ui_controller.show_transcription_retry_failure(outcome['notice'])
                 else:
                     self._notify(outcome['notice'])
@@ -3315,8 +3285,8 @@ class TranscriptionRuntime:
         self._state.streaming_text = ""
 
     def _model_info_for_history(self) -> str:
-        if self._meeting_asr is not None:
-            return self._meeting_asr.dictation_model_name
+        if self._work.meeting_asr is not None:
+            return self._work.meeting_asr.dictation_model_name
         model_info = self.controller._current_model_name
         if self.controller._current_model_name == "local_whisper":
             local_backend = self.controller.transcription_backends.get("local_whisper")
@@ -3366,7 +3336,7 @@ class TranscriptionRuntime:
 
         if auto_paste and not paste_blocked:
             # Explicit pastes and rewrites can run independently of dictation.
-            timing = None if force_paste else self._stop_timing
+            timing = None if force_paste else self._work.stop_timing
             return self._paste_transcript(transcript, settings, html, _status, timing, original)
 
         # Only a paste consumes the clipboard snapshot prefetched when the
@@ -3397,7 +3367,7 @@ class TranscriptionRuntime:
         return False
 
     def _paste_transcript(
-        self, transcript: str, settings, html: str, report, timing: _StopTiming | None,
+        self, transcript: str, settings, html: str, report, timing: StopTiming | None,
         original: Optional[window_target.WindowTarget] = None,
     ) -> bool:
         """Stage ``transcript`` on the clipboard and send the paste keystroke.
@@ -3520,10 +3490,10 @@ class TranscriptionRuntime:
         if self.controller.recorder.is_recording or not self._claim_job(job, require_idle_recorder=True):
             self._refuse_rewrite(job)
             return False
-        self._forget_recording()
+        self._forget_recording(self._work)
         with self._job_lock:
-            self._rewrite_pending = True
-            self._deliver_to_clipboard = True
+            self._work.rewrite_pending = True
+            self._work.deliver_to_clipboard = True
         self._clear_pending_audio_metadata()
         self._state.source_name = source_name
         self.controller.overlay_state_update.emit(OverlayState.REWRITING)
@@ -3550,7 +3520,7 @@ class TranscriptionRuntime:
         message and frees the slot.
         """
         with self._job_lock:
-            self._rewrite_pending = False
+            self._work.rewrite_pending = False
         try:
             self.controller.executor.submit(self._run_rewrite, work)
         except Exception as exc:
@@ -3572,17 +3542,17 @@ class TranscriptionRuntime:
     def abandon_rewrite_job(self, status: str) -> None:
         """Free a slot claimed by begin_rewrite_job that was never submitted."""
         with self._job_lock:
-            if not self._rewrite_pending:
+            if not self._work.rewrite_pending:
                 return
-            self._rewrite_pending = False
+            self._work.rewrite_pending = False
         self.controller.overlay_state_update.emit(OverlayState.NONE)
-        if self._cancel_requested.is_set():
+        if self._work.cancel_requested.is_set():
             # A cancel during the selection read already said "Canceled";
             # it ends the job for listeners as it would a running rewrite.
             publish_event(
                 event_catalog.TRANSCRIPTION_FAILED,
                 event_catalog.transcription_failed(
-                    self._active_job, event_catalog.FAILURE_CANCELED),
+                    self._work.active_job, event_catalog.FAILURE_CANCELED),
             )
         elif status:
             self.controller.status_update.emit(status)
@@ -3600,7 +3570,7 @@ class TranscriptionRuntime:
         """
         with self._job_lock:
             busy = self._job_active and (
-                job is None or getattr(self._active_job, "id", None) != job.id
+                job is None or getattr(self._work.active_job, "id", None) != job.id
             )
         if self.controller.recorder.is_recording or busy:
             self._notify(self._report_busy("pasting"))
@@ -3613,15 +3583,15 @@ class TranscriptionRuntime:
         return pasted
 
     def on_transcription_error(self, error_message: str) -> None:
-        self._stop_timing = None
-        job = self._active_job
+        self._work.stop_timing = None
+        job = self._work.active_job
         # Reported now; keeping its audio is all that holds the slot.
         self._settle()
         with self._job_lock:
-            refused, self._refused = self._refused, False
+            refused, self._work.refused = self._work.refused, False
         if refused:
             category = event_catalog.FAILURE_REFUSED
-        elif self._cancel_requested.is_set():
+        elif self._work.cancel_requested.is_set():
             category = event_catalog.FAILURE_CANCELED
         else:
             category = event_catalog.FAILURE_FAILED
@@ -3632,10 +3602,10 @@ class TranscriptionRuntime:
         if category == event_catalog.FAILURE_CANCELED:
             # A Cancel throws a walkthrough's screenshots away whenever it
             # comes, as it does while recording.
-            self._end_walkthrough(keep=False)
+            self._end_walkthrough(keep=False, context=self._work)
         pending_audio = self._state.audio_path
         status = self._error_status(error_message, job, refused=refused)
-        if self._retry_entry_id:
+        if self._work.retry_entry_id:
             status += " — recording kept in History"
         self.controller.ui_controller.set_status(status)
         self.controller.ui_controller.show_transcription_error(status)
@@ -3670,7 +3640,7 @@ class TranscriptionRuntime:
         from services.walkthrough.finish import kept_note
 
         with self._job_lock:
-            session = self._walkthrough
+            session = self._work.walkthrough
         return status + kept_note(session)
 
     def _save_failed_recording(self, path: str, status: str) -> None:
@@ -3689,7 +3659,7 @@ class TranscriptionRuntime:
                         acknowledge()
                 status += " — recording saved in History. Select Retry transcription."
                 notice = ("Reconnect failed. Audio saved in History."
-                          if self._remote_retry_exhausted else
+                          if self._work.remote_retry_exhausted else
                           "Transcription failed. Retry the recording from History.")
             else:
                 status += " — audio could not be retained in History; recovery copy kept"
@@ -3730,7 +3700,7 @@ class TranscriptionRuntime:
             if name:
                 status += f' — audio saved in Recordings as {name}'
                 with self._job_lock:
-                    session = self._walkthrough
+                    session = self._work.walkthrough
                 if (os.path.abspath(path) == os.path.abspath(config.RECORDED_AUDIO_FILE)
                         and (session is None or session.has_recovery_audio())):
                     acknowledge = getattr(self.controller.recorder, 'acknowledge_recording', None)

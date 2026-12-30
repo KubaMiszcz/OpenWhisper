@@ -102,6 +102,55 @@ def test_native_cancel_reaps_stalled_worker_and_next_decode_reloads(native_worke
     assert all(p.poll() is not None for p in processes)
 
 
+class _WatchedLock:
+    """A request lock that reports when a caller has to wait for it."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.waited = threading.Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waited.set()
+            self.lock.acquire()
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+@pytest.mark.parametrize("cancel_everything", [False, True])
+def test_one_requests_cancel_spares_the_requests_waiting_behind_it(
+    native_worker, cancel_everything
+):
+    started, processes = native_worker
+    model = isolated.IsolatedWhisperModel("base")
+    queue_lock = model._request_lock = _WatchedLock(model._request_lock)
+    cancel = threading.Event()
+    try:
+        with ThreadPoolExecutor() as executor:
+            first = executor.submit(
+                model.transcribe_cancelable, "block.wav", should_cancel=cancel.is_set)
+            wait_for_file(started)
+            second = executor.submit(model.transcribe, "next.wav")
+            assert queue_lock.waited.wait(PROMPT_S)
+            if cancel_everything:
+                model.cancel()
+            else:
+                cancel.set()
+            with pytest.raises(RuntimeError, match="canceled"):
+                first.result(timeout=PROMPT_S)
+            if cancel_everything:
+                with pytest.raises(RuntimeError, match="canceled"):
+                    second.result(timeout=PROMPT_S)
+            else:
+                segments, _info = second.result(timeout=PROMPT_S)
+                assert [s.text for s in segments] == ["fresh result"]
+                assert len(processes) == 2
+    finally:
+        model.close()
+    assert all(p.poll() is not None for p in processes)
+
+
 def test_preview_numpy_audio_uses_same_cancelable_model_contract(native_worker, tmp_path, monkeypatch):
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     model = isolated.IsolatedWhisperModel("base")

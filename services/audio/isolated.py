@@ -149,8 +149,9 @@ class IsolatedWhisperModel:
                                              numpy_audio=temporary is not None, options=options,
                                              timeout=7200., cancel=cancel, **position)
                 except BaseException:
-                    # Timeout/native crash also has a recoverable next attempt.
-                    self.cancel()
+                    # This request's cancel, timeout or native crash ends its
+                    # worker only; requests waiting behind it get a new one.
+                    self._discard(process)
                     raise
             for s in result["segments"]:
                 if "words" in s:
@@ -164,7 +165,14 @@ class IsolatedWhisperModel:
                 except FileNotFoundError:
                     pass  # The worker removes the audio immediately after reading.
 
+    def _discard(self, process):
+        with self._state_lock:
+            if self._process is process:
+                self._process = None
+        process.close()
+
     def cancel(self):
+        """Stop the request in flight and every one waiting behind it."""
         with self._state_lock:
             self._generation += 1
             process, self._process = self._process, None

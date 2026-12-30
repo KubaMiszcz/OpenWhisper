@@ -59,6 +59,11 @@ class TranscriptionBackend(ABC):
     #: pass it only when this is True and a text filter asks for word timings.
     supports_word_timestamps: bool = False
 
+    #: Whether ``transcribe`` also takes ``cancel=``, a threading.Event that
+    #: stops that call alone. ``cancel_transcription`` still stops whatever
+    #: the backend is doing. Callers pass it only when this is True.
+    supports_cancel_event: bool = False
+
     #: Whether ``prepare_for_transcription`` has work to do. The runtime then
     #: calls it on a thread of its own each time a recording starts.
     prepares_for_transcription: bool = False

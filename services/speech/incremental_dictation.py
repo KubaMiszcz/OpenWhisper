@@ -267,7 +267,7 @@ class DictationSession:
         """Whether a final pass with ``recognition`` decodes like these windows."""
         return _context_key(recognition) == _context_key(self.recognition)
 
-    def finish(self, audio_path: str) -> Optional[str]:
+    def finish(self, audio_path: str, cancel=None) -> Optional[str]:
         """The saved recording's transcript, or None to decode the file instead.
 
         None when nothing was decoded early (a short dictation falls straight
@@ -289,10 +289,12 @@ class DictationSession:
             return None
         early = len(self._texts)
         started = time.perf_counter()
+        options = self._phrase_options()
+        if cancel is not None:
+            options["cancel"] = cancel
         try:
             texts = self.backend.transcribe_windows(
-                self._verified_final_windows(audio_path), self._language,
-                **self._phrase_options(),
+                self._verified_final_windows(audio_path), self._language, **options,
             )
             reason = self._stale()
             if reason:
@@ -450,14 +452,15 @@ class IncrementalDictation:
             self._stream_final = None if finished is None else (finished, recorded_sec)
 
     def transcribe(self, backend, audio_path: str, *, recognition=None,
-                   word_timestamps: bool = False) -> str:
+                   word_timestamps: bool = False, cancel=None) -> str:
         """``backend.transcribe(audio_path)``, reusing this dictation's early windows.
 
         Only the dictation's own recording can use them, and only when the
         final pass's ``recognition`` is the one they decoded with; an upload
         or a retranscribe takes the plain path and drops any stale session.
         ``word_timestamps`` applies to a decode of the whole file; reused
-        early windows carry no timings.
+        early windows carry no timings. ``cancel`` is passed on only for a
+        backend that takes it.
         """
         with self._lock:
             session, self._session = self._session, None
@@ -478,7 +481,7 @@ class IncrementalDictation:
             elif not session.matches(recognition):
                 session.discard("the dictation's language or vocabulary changed")
             else:
-                text = session.finish(audio_path)
+                text = session.finish(audio_path, cancel=cancel)
                 if text is not None:
                     return text
         options: dict = {}
@@ -486,4 +489,6 @@ class IncrementalDictation:
             options["recognition"] = recognition
         if word_timestamps:
             options["word_timestamps"] = True
+        if cancel is not None:
+            options["cancel"] = cancel
         return backend.transcribe(audio_path, **options)

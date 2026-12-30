@@ -2336,7 +2336,7 @@ class TestApplicationController:
         available = True
         backend.is_available = lambda: available
 
-        def decode(_path):
+        def decode(_path, **_options):
             nonlocal available
             if backend.transcribe.call_count == 1:
                 available = False
