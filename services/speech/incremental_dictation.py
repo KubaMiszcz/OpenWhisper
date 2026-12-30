@@ -412,6 +412,8 @@ class IncrementalDictation:
         self._session: Optional[DictationSession] = None
         #: ``(FinishedStream, recorded seconds)`` of the stopped dictation.
         self._stream_final: Optional[tuple] = None
+        #: Where the stopped dictation was saved, when not the shared WAV.
+        self._recording_path: Optional[str] = None
 
     def start(
         self, controller, *, recognition=None, wait_for_host: Callable[[], bool] | None = None,
@@ -428,7 +430,7 @@ class IncrementalDictation:
             session = None
         with self._lock:
             previous, self._session = self._session, session
-            self._stream_final = None
+            self._stream_final = self._recording_path = None
         if previous is not None:
             previous.discard("a new recording started")
         if session is not None:
@@ -438,9 +440,14 @@ class IncrementalDictation:
         """Drop the session of a canceled recording without waiting on it."""
         with self._lock:
             session, self._session = self._session, None
-            self._stream_final = None
+            self._stream_final = self._recording_path = None
         if session is not None:
             session.discard("the recording was canceled")
+
+    def recording_saved(self, audio_path: str) -> None:
+        """The stopped dictation is in ``audio_path``; only it may reuse the early work."""
+        with self._lock:
+            self._recording_path = audio_path
 
     def keep_stream_final(self, finished, recorded_sec: float) -> None:
         """Hold the stopped dictation's native preview stream for ``transcribe``.
@@ -465,7 +472,9 @@ class IncrementalDictation:
         with self._lock:
             session, self._session = self._session, None
             kept, self._stream_final = self._stream_final, None
-        if kept is not None and _same_file(audio_path, config.RECORDED_AUDIO_FILE):
+            saved = self._recording_path
+        own = _same_file(audio_path, saved or config.RECORDED_AUDIO_FILE)
+        if kept is not None and own:
             # The preview's stream decoded the whole dictation already; its
             # engine takes no vocabulary, so the context cannot change it.
             text = stream_final_text(backend, *kept)
@@ -474,8 +483,8 @@ class IncrementalDictation:
         if session is not None:
             if not (
                 session.backend is backend
-                and _same_file(audio_path, config.RECORDED_AUDIO_FILE)
-                and _same_file(audio_path, session.recorder.output_file)
+                and own
+                and (saved or _same_file(audio_path, session.recorder.output_file))
             ):
                 session.discard("the job is not this recording's")
             elif not session.matches(recognition):

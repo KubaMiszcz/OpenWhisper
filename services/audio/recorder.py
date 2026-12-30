@@ -215,8 +215,8 @@ class AudioRecorder:
         settings = settings_manager.load_all_settings()
         if not audio_devices.legacy_migration_pending(settings):
             return cls(device_priority=audio_devices.load_priority(
-                settings, manager=settings_manager, sd=sd))
-        recorder = cls()
+                settings, manager=settings_manager, sd=sd), per_recording_files=True)
+        recorder = cls(per_recording_files=True)
         threading.Thread(
             target=recorder._adopt_migrated_priority, args=(settings_manager,),
             name="dictation-mic-migration", daemon=True,

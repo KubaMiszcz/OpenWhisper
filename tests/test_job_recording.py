@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from config import config
 from services.audio.recorder import AudioRecorder
 from services.audio.recording_journal import (
     RecordingJournal,
@@ -113,5 +114,14 @@ def test_other_recorders_keep_saving_to_their_own_file(output):
         _record(recorder, 100)
         assert Path(output).exists()
         assert recorder.take_recording() is None
+    finally:
+        recorder.cleanup()
+
+
+def test_the_dictation_recorder_keeps_a_file_per_recording():
+    recorder = AudioRecorder.from_settings()
+    try:
+        assert recorder.per_recording_files
+        assert recorder.output_file == config.RECORDED_AUDIO_FILE
     finally:
         recorder.cleanup()

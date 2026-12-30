@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from config import config
 from services.audio import audio_player
+from services.audio.recording_journal import JobRecording
 from services.speech import dictation_pipeline, recognition_context
 from services.focus_context import window_target
 from services.actions.model import AGENT_NAMES, ActionKind
@@ -545,6 +546,8 @@ class TranscriptionRuntime:
             record_metrics(cancel_s=time.monotonic() - work.cancel_started_at)
             work.cancel_started_at = 0.0
         self._release_remote_recording(work)
+        if work.audio is not None:
+            work.audio.release()
         with self._job_lock:
             # Retry all owns the slot through each save. Never launch the next
             # decode until this recording's result is durable or has failed.
@@ -1219,19 +1222,22 @@ class TranscriptionRuntime:
             if file_size is None:
                 return
 
+            assert self._work.audio is not None  # _saved_recording_size took it
+            audio_path = self._work.audio.path
+            self._work.incremental.recording_saved(audio_path)
             if echo_reference is not None:
-                self._apply_echo_cancellation(config.RECORDED_AUDIO_FILE, echo_reference)
-                if os.path.exists(config.RECORDED_AUDIO_FILE):
-                    file_size = os.path.getsize(config.RECORDED_AUDIO_FILE)
+                self._apply_echo_cancellation(audio_path, echo_reference)
+                if os.path.exists(audio_path):
+                    file_size = os.path.getsize(audio_path)
 
-            self._state.audio_path = config.RECORDED_AUDIO_FILE
+            self._state.audio_path = audio_path
             # A partial capture or an unavailable engine can end this job before
             # decoding starts. Keep the WAV with the screenshots first.
             with self._job_lock:
                 walkthrough = self._work.walkthrough
             if walkthrough is not None:
                 try:
-                    walkthrough.preserve_audio(config.RECORDED_AUDIO_FILE)
+                    walkthrough.preserve_audio(audio_path)
                 except OSError:
                     logger.exception("Could not keep the walkthrough's recovery audio")
             self._state.audio_duration = (
@@ -1266,7 +1272,7 @@ class TranscriptionRuntime:
                 "Transcription started. Duration: "
                 f"{self.controller.recorder.get_recording_duration():.2f}s"
             )
-            self._run_transcription_job(config.RECORDED_AUDIO_FILE)
+            self._run_transcription_job(audio_path)
         except Exception as exc:
             logger.error(f"Failed to start transcription: {exc}", exc_info=True)
             self.controller.transcription_failed.emit(_start_failure_message(exc))
@@ -1300,18 +1306,47 @@ class TranscriptionRuntime:
             )
             return None
 
-        if not os.path.exists(config.RECORDED_AUDIO_FILE):
-            logger.error(f"Audio file not found: {config.RECORDED_AUDIO_FILE}")
+        audio = self._work.audio = self._take_recording()
+        if not os.path.exists(audio.path):
+            logger.error(f"Audio file not found: {audio.path}")
             self.controller.transcription_failed.emit("Audio file not created")
             return None
 
-        file_size = os.path.getsize(config.RECORDED_AUDIO_FILE)
+        file_size = os.path.getsize(audio.path)
         logger.info(f"Audio file size: {file_size} bytes")
         if file_size < MIN_RECORDING_BYTES:
             logger.error(f"Audio file too small: {file_size} bytes")
             self.controller.transcription_failed.emit("Audio file is empty or corrupted")
             return None
         return file_size
+
+    def _take_recording(self) -> JobRecording:
+        """The recording just saved, as the slot's job now owns it."""
+        take = getattr(self.controller.recorder, "take_recording", None)
+        audio = take() if callable(take) else None
+        if isinstance(audio, JobRecording):
+            return audio
+        # A recorder without a file per recording saves to the shared WAV and
+        # keeps the journal itself.
+        return JobRecording(config.RECORDED_AUDIO_FILE, self._acknowledge_recorder)
+
+    def _is_recorded_audio(self, path: str) -> bool:
+        """Whether ``path`` is the slot job's own recording, not an upload or a History file."""
+        audio = self._work.audio
+        own = audio.path if audio is not None else config.RECORDED_AUDIO_FILE
+        return os.path.abspath(path) == os.path.abspath(own)
+
+    def _acknowledge_recording(self) -> None:
+        """The job's audio is kept elsewhere now: drop its own WAV and journal."""
+        if self._work.audio is not None:
+            self._work.audio.acknowledge()
+        else:
+            self._acknowledge_recorder()
+
+    def _acknowledge_recorder(self) -> None:
+        acknowledge = getattr(self.controller.recorder, "acknowledge_recording", None)
+        if acknowledge:
+            acknowledge()
 
     def _recording_source_name(self, job) -> str:
         """The history source name for a recorded job."""
@@ -2712,13 +2747,11 @@ class TranscriptionRuntime:
 
     def _drop_instruction_audio(self) -> None:
         pending = self._state.audio_path
-        if pending and os.path.abspath(pending) == os.path.abspath(config.RECORDED_AUDIO_FILE):
-            acknowledge = getattr(self.controller.recorder, "acknowledge_recording", None)
-            if acknowledge:
-                try:
-                    acknowledge()
-                except Exception:
-                    logger.exception("Could not drop the Command Mode recording")
+        if pending and self._is_recorded_audio(pending):
+            try:
+                self._acknowledge_recording()
+            except Exception:
+                logger.exception("Could not drop the Command Mode recording")
         # The held slot keeps other jobs off both until on_transcription_error.
         self._state.audio_path = None
 
@@ -3233,10 +3266,8 @@ class TranscriptionRuntime:
                                  "in History to free space.")
                     if not limited and not getattr(entry, 'audio_file', None):
                         error = 'Transcript saved, but audio could not be retained; recovery copy kept'
-                    elif os.path.abspath(source) == os.path.abspath(config.RECORDED_AUDIO_FILE):
-                        acknowledge = getattr(self.controller.recorder, 'acknowledge_recording', None)
-                        if acknowledge:
-                            acknowledge()
+                    elif self._is_recorded_audio(source):
+                        self._acknowledge_recording()
         except Exception as exc:
             logger.exception('Failed to save transcription to history')
             error = f'History could not be saved: {exc}. Copy the transcript before closing.'
@@ -3249,7 +3280,7 @@ class TranscriptionRuntime:
                 destination = self.controller.ui_controller.choose_retry_destination()
                 if destination is not None:
                     # Keep the recording slot until the worker has finished
-                    # reading the one shared Quick Record WAV.
+                    # reading the job's WAV.
                     self.controller.persistence_executor.submit(
                         self._resolve_retry_storage, path, destination,
                     )
@@ -3653,10 +3684,8 @@ class TranscriptionRuntime:
                 entry_kind=FAILED_RECORDING_KIND,
             )
             if entry.audio_file:
-                if os.path.abspath(path) == os.path.abspath(config.RECORDED_AUDIO_FILE):
-                    acknowledge = getattr(self.controller.recorder, 'acknowledge_recording', None)
-                    if acknowledge:
-                        acknowledge()
+                if self._is_recorded_audio(path):
+                    self._acknowledge_recording()
                 status += " — recording saved in History. Select Retry transcription."
                 notice = ("Reconnect failed. Audio saved in History."
                           if self._work.remote_retry_exhausted else
@@ -3682,12 +3711,12 @@ class TranscriptionRuntime:
                 history_manager.save_retry_copy(path, destination)
                 status = "Recording saved outside History. Drop the file into Quick Record to transcribe it."
             else:
-                if os.path.abspath(path) != os.path.abspath(config.RECORDED_AUDIO_FILE):
+                if not self._is_recorded_audio(path):
                     raise ValueError("This file isn't the temporary dictation recording.")
                 os.remove(path)
                 status = "New recording discarded. Earlier retries are still in History."
-            if os.path.abspath(path) == os.path.abspath(config.RECORDED_AUDIO_FILE):
-                self.controller.recorder.acknowledge_recording()
+            if self._is_recorded_audio(path):
+                self._acknowledge_recording()
         except Exception as exc:
             logger.exception("Could not resolve full retry storage")
             status = (f"Recording kept for recovery. {exc} Restart OpenWhisper and move "
@@ -3701,11 +3730,9 @@ class TranscriptionRuntime:
                 status += f' — audio saved in Recordings as {name}'
                 with self._job_lock:
                     session = self._work.walkthrough
-                if (os.path.abspath(path) == os.path.abspath(config.RECORDED_AUDIO_FILE)
+                if (self._is_recorded_audio(path)
                         and (session is None or session.has_recovery_audio())):
-                    acknowledge = getattr(self.controller.recorder, 'acknowledge_recording', None)
-                    if acknowledge:
-                        acknowledge()
+                    self._acknowledge_recording()
             elif os.path.isfile(path):
                 status += ' — audio retention failed; original and recovery copy kept'
         except Exception:

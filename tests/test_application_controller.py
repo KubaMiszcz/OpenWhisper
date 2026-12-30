@@ -13,6 +13,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from config import config
+from services.audio.recorder import AudioRecorder
+from services.audio.recording_journal import (
+    RecordingJournal,
+    recover_recordings,
+    recovery_directory,
+)
 from services.storage.history_manager import RetryStorageFull
 from services.storage.models import FAILED_RECORDING_KIND
 
@@ -2071,6 +2077,50 @@ class TestApplicationController:
         controller._on_transcription_complete("saved text", None)
         assert "Transcript saved without audio" in controller.ui_controller.statuses[-1]
         acknowledge.assert_called_once_with()
+
+    @pytest.mark.parametrize("outcome", ["saved", "failed", "not retained"])
+    def test_a_dictation_is_transcribed_from_its_own_wav(self, outcome):
+        controller = self._create_controller()
+        runtime = controller.transcription_runtime
+        recorder = AudioRecorder(output_file=config.RECORDED_AUDIO_FILE, per_recording_files=True)
+        journal = recorder._audio_spool = RecordingJournal(
+            recorder.output_file, recorder.rate, recorder.channels, 2, recorder._fail_capture)
+        block = bytes(2 * recorder.rate)
+        assert journal.append(block)
+        recorder._recorded_bytes, recorder._recorded_sample_frames = len(block), recorder.rate
+        journal._queue.join()
+        recorder.wait_for_stop_completion = lambda: True
+        controller.recorder = recorder
+        decoded = []
+
+        def transcribe(path):
+            decoded.append((path, Path(path).is_file()))
+            if outcome == "failed":
+                raise ValueError("backend unavailable")
+            return "words"
+
+        controller.current_backend.transcribe = transcribe
+        if outcome == "not retained":
+            self.history_manager.add_entry = add_entry = Mock(
+                return_value=types.SimpleNamespace(audio_file=None, audio_retention_limited=False))
+
+        assert runtime._claim_job()
+        runtime.finish_recording_job()
+
+        assert not runtime.has_active_job
+        [(path, existed)] = decoded
+        root = recovery_directory(config.RECORDED_AUDIO_FILE)
+        assert existed and Path(path) == journal.directory / "audio.wav"
+        assert not Path(config.RECORDED_AUDIO_FILE).exists()
+        if outcome == "not retained":
+            # The job let the journal go: the next start recovers the audio.
+            assert add_entry.call_args.kwargs["source_audio_path"] == path
+            recovered = recover_recordings(
+                config.RECORDED_AUDIO_FILE, str(Path(self.temp_dir.name) / "recovered"))
+            assert len(recovered) == 1
+        else:
+            assert self.history_manager.entries[0]["source_audio_path"] == path
+        assert list(root.iterdir()) == []
 
     @pytest.mark.parametrize("recover", [True, False])
     def test_quick_record_retries_before_reporting_a_single_outcome(self, recover):

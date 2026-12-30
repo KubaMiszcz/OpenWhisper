@@ -11,6 +11,7 @@ import dataclasses
 import threading
 from typing import Any, Optional
 
+from services.audio.recording_journal import JobRecording
 from services.cleanup.cleanup_profiles import CleanupProfile
 from services.speech import dictation_pipeline
 from services.speech.incremental_dictation import IncrementalDictation
@@ -84,6 +85,8 @@ class JobContext:
     #: only while history or the audio is saved, and a Cancel has nothing left
     #: to stop. Read and changed under the runtime's _job_lock.
     saving: bool = False
+    #: The stopped recording's WAV and journal, this job's alone.
+    audio: Optional[JobRecording] = None
     stop_timing: Optional[StopTiming] = None
     cancel_started_at: float = 0.0
     #: Why the most recent cleanup pass fell back to raw text, or None.
@@ -144,6 +147,7 @@ class JobContext:
         self.profile_settings = None
         self.auto_profiles = ()
         self.active_job = None
+        self.audio = None
         self.saving = False
         self.stop_timing = None
         self.formatting_profile = None
