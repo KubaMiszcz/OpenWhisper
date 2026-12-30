@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
+import pytest
 
 from config import config
 
@@ -235,3 +236,21 @@ def test_preview_that_cannot_start_shows_no_empty_overlay():
 
     runtime.streaming_overlay_show.emit.assert_not_called()
     controller.recorder.set_streaming_callback.assert_called_with(None)
+
+
+@pytest.mark.parametrize("takes_cancel_event", [False, True])
+def test_the_decode_gets_the_jobs_own_cancel_event(tmp_path, monkeypatch, takes_cancel_event):
+    controller, runtime, wav = _runtime(tmp_path, monkeypatch)
+    received = []
+
+    def transcribe(_path, **options):
+        received.append(options)
+        return "words"
+
+    controller.current_backend.transcribe = transcribe
+    controller.current_backend.supports_cancel_event = takes_cancel_event
+    assert runtime._claim_job()
+    runtime.transcribe_audio_file(wav)
+
+    expected = {"cancel": runtime._cancel_requested} if takes_cancel_event else {}
+    assert received == [expected]

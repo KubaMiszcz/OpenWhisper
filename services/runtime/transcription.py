@@ -2233,6 +2233,12 @@ class TranscriptionRuntime:
                     self._active_job = job
         return job, recognition
 
+    def _cancel_option(self, backend) -> dict:
+        """What ties a ``transcribe`` call to this job's cancel, if it can."""
+        if getattr(backend, "supports_cancel_event", False) is True:
+            return {"cancel": self._cancel_requested}
+        return {}
+
     def _timed_decode(self, backend, decode):
         """``decode()``'s result, with its time kept for the stats line."""
         self._state.start_time = time.time()
@@ -2261,6 +2267,7 @@ class TranscriptionRuntime:
 
                 if filters.wants_word_timestamps(job, settings_manager.load_all_settings()):
                     options["word_timestamps"] = True
+            options.update(self._cancel_option(backend))
             return recognition_context.transcribe(
                 self._incremental, backend, audio_path, recognition, **options)
 
@@ -2322,7 +2329,8 @@ class TranscriptionRuntime:
         shots = list(board.shots)
         texts, notes = self._timed_decode(backend, lambda: finish.transcribe_sections(
             audio_path, board,
-            lambda path: str(recognition_context.transcribe(self._incremental, backend, path, recognition)),
+            lambda path: str(recognition_context.transcribe(
+                self._incremental, backend, path, recognition, **self._cancel_option(backend))),
             before_each=self._report_section,
         ))
         self._raise_if_canceled()

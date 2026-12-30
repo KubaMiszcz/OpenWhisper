@@ -1,4 +1,5 @@
 """Public file transcription contracts, with a lazy fake decoder."""
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -283,3 +284,23 @@ def test_word_timestamps_reach_only_a_backend_that_supports_them(supported):
         IncrementalDictation(), backend, "a.wav", None, word_timestamps=True)
     expected = {"word_timestamps": True} if supported else {}
     backend.transcribe.assert_called_once_with("a.wav", **expected)
+
+
+def test_a_calls_own_cancel_event_stops_it_without_canceling_the_backend(backend):
+    cancel = threading.Event()
+
+    def segments():
+        yield SimpleNamespace(text="first", start=0, end=0.5)
+        cancel.set()
+        yield SimpleNamespace(text="second", start=0.5, end=1)
+
+    info = SimpleNamespace(language="en", language_probability=1.0)
+    backend.model.transcribe.return_value = (segments(), info)
+    with pytest.raises(Exception, match="canceled"):
+        backend.transcribe("synthetic.wav", cancel=cancel)
+    assert not backend.should_cancel
+    backend.model.cancel.assert_not_called()
+
+    backend.model.transcribe.return_value = (
+        iter([SimpleNamespace(text="next", start=0, end=0.5)]), info)
+    assert backend.transcribe("synthetic.wav", cancel=threading.Event()) == "next"

@@ -109,6 +109,8 @@ class LocalWhisperBackend(TranscriptionBackend):
 
     supports_recognition = True
 
+    supports_cancel_event = True
+
     def __init__(
         self,
         model_name: Optional[str] = None,
@@ -488,16 +490,20 @@ class LocalWhisperBackend(TranscriptionBackend):
             )
 
     def transcribe(self, audio_path: str, recognition=None, *,
-                   word_timestamps: bool = False) -> str:
+                   word_timestamps: bool = False,
+                   cancel: Optional[threading.Event] = None) -> str:
         """Transcribe an audio file with the loaded faster-whisper model.
 
         ``recognition``'s phrases become ``hotwords``, which faster-whisper
         puts in every window's prompt, and its language replaces detection.
         ``word_timestamps`` adds word timings to the same decode, for text
-        filters that ask for them.
+        filters that ask for them. ``cancel`` stops this call alone.
         """
         if not self.is_available():
             raise Exception("Faster-whisper model is not available.")
+
+        def canceled() -> bool:
+            return self.should_cancel or (cancel is not None and cancel.is_set())
 
         try:
             self.is_transcribing = True
@@ -516,7 +522,7 @@ class LocalWhisperBackend(TranscriptionBackend):
             cancel_options: dict[str, Any]
             if isinstance(model, IsolatedWhisperModel):
                 transcribe = model.transcribe_cancelable
-                cancel_options = {"should_cancel": lambda: self.should_cancel}
+                cancel_options = {"should_cancel": canceled}
                 if self.on_position is not None:
                     cancel_options["on_position"] = self.on_position
             else:
@@ -543,7 +549,7 @@ class LocalWhisperBackend(TranscriptionBackend):
             timed_words: list[TimedSegment] = []
             words_complete = word_timestamps
             for segment in segments:
-                if self.should_cancel:
+                if canceled():
                     logger.info("Transcription canceled by user")
                     raise Exception("Transcription canceled")
                 text_parts.append(segment.text)

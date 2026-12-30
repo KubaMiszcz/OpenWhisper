@@ -42,6 +42,10 @@ def _is_set(event) -> bool:
     return event is not None and event.is_set()
 
 
+def _cancel_options(cancel) -> dict:
+    return {} if cancel is None else {"cancel": cancel}
+
+
 def _phrase_options(phrases) -> dict:
     # A decode without a vocabulary is called exactly as before there was one.
     return {"phrases": tuple(phrases)} if phrases else {}
@@ -49,6 +53,7 @@ def _phrase_options(phrases) -> dict:
 
 class LocalSpeechBackend(TranscriptionBackend):
     supports_recognition = True
+    supports_cancel_event = True
     #: True for RemoteSpeechBackend, whose worker runs on another computer.
     is_remote = False
 
@@ -477,38 +482,48 @@ class LocalSpeechBackend(TranscriptionBackend):
             raise RuntimeError("Transcription canceled")
         return speech
 
-    def transcribe(self, audio_path: str, recognition=None) -> str:
+    def transcribe(self, audio_path: str, recognition=None, *, cancel=None) -> str:
         from services.local_asr.audio import windows
+        options = _cancel_options(cancel)
         if not recognition:
-            return self.join_texts(self.transcribe_windows(windows(audio_path)))
+            return self.join_texts(self.transcribe_windows(windows(audio_path), **options))
         language, phrases = self.recognition_inputs(recognition)
         return self.join_texts(self.transcribe_windows(
-            windows(audio_path), language, **_phrase_options(phrases)
+            windows(audio_path), language, **_phrase_options(phrases), **options
         ))
 
-    def transcribe_windows(self, windows, language=None, *, phrases=()) -> list[str]:
+    def transcribe_windows(self, windows, language=None, *, phrases=(),
+                           cancel=None) -> list[str]:
         """Decode ``(offset, audio)`` windows as one durable transcription.
 
         ``transcribe`` passes a file's ``windows()``; incremental dictation
         passes the windows a recording had left at stop. Both mark the engine
         busy for the cancel flow and refuse a canceled or unloaded engine the
-        same way. Returns each window's text, in order.
+        same way. Returns each window's text, in order. ``cancel`` stops this
+        call between requests to the worker, which stays loaded.
         """
         with self._decode_lock:
             self.is_transcribing = True
             try:
-                if self.should_cancel:
-                    raise RuntimeError("Transcription canceled")
+                self._raise_if_canceled(cancel)
                 if not self.is_available():
                     raise RuntimeError(self.device_info)
                 if self.backend_id == "qwen_asr" and self.device == "cuda" and not self.is_remote:
-                    return self._transcribe_batched(windows, language)
-                return [self._transcribe_audio(audio, language, phrases)["text"]
-                        for _offset, audio in windows]
+                    return self._transcribe_batched(windows, language, cancel)
+                texts = []
+                for _offset, audio in windows:
+                    self._raise_if_canceled(cancel)
+                    texts.append(self._transcribe_audio(audio, language, phrases)["text"])
+                self._raise_if_canceled(cancel)
+                return texts
             finally:
                 self.is_transcribing = False
 
-    def _transcribe_batched(self, windows, language) -> list[str]:
+    def _raise_if_canceled(self, cancel=None) -> None:
+        if self.should_cancel or _is_set(cancel):
+            raise RuntimeError("Transcription canceled")
+
+    def _transcribe_batched(self, windows, language, cancel=None) -> list[str]:
         """Qwen on this computer's GPU: several windows per worker request.
 
         Windows are read only as far as the next request needs, so a long
@@ -524,8 +539,7 @@ class LocalSpeechBackend(TranscriptionBackend):
         language = language or self.request_language()
         texts, group, limit = [], [], MAX_BATCH_SIZE
         for _offset, audio in windows:
-            if self.should_cancel:
-                raise RuntimeError("Transcription canceled")
+            self._raise_if_canceled(cancel)
             texts.append("")
             if self._audible(audio) and self._qwen_has_speech(audio):
                 group.append((len(texts) - 1, audio))
@@ -534,6 +548,7 @@ class LocalSpeechBackend(TranscriptionBackend):
                 group = []
         if group:
             self._decode_batch(process, group, language, limit, texts)
+        self._raise_if_canceled(cancel)
         return texts
 
     def _decode_batch(self, process, group, language, limit, texts) -> int:

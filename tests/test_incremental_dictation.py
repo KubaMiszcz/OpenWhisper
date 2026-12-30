@@ -612,3 +612,30 @@ def test_read_recorded_bytes_restores_the_write_position(recorder):
     assert np.array_equal(pcm[:5000], np.concatenate((first, second)))
     recorder.clear_recording_data()
     assert recorder.read_recorded_bytes(2) is None
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_a_jobs_cancel_event_stops_its_decode_and_leaves_the_engine_loaded(
+    controller, recorder, backend, early
+):
+    slot = IncrementalDictation()
+    cancel = threading.Event()
+    if early:
+        session, path, _calls = long_session(controller, recorder, backend)
+        slot._session = session
+    else:
+        capture(recorder, speech_like(70, seed=3))
+        path = stop(recorder)
+    engine = backend._recognize
+
+    def decode_then_cancel(audio, language=None):
+        cancel.set()
+        return engine(audio, language)
+
+    backend._recognize = decode_then_cancel
+    with pytest.raises(RuntimeError, match="canceled"):
+        slot.transcribe(backend, path, cancel=cancel)
+    assert not backend.should_cancel and not backend.is_transcribing
+
+    backend._recognize = engine
+    assert backend.transcribe(path, cancel=threading.Event())
