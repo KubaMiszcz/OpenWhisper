@@ -265,6 +265,26 @@ def test_long_dictation_decodes_windows_while_recording_and_matches_the_file_pat
     assert "  " not in text  # an empty window leaves no extra space
 
 
+def test_a_dictation_saved_to_its_own_file_still_reuses_its_early_windows(
+    controller, recorder, backend
+):
+    recorder.per_recording_files = True
+    session, _shared, _calls = long_session(controller, recorder, backend)
+    audio = recorder.take_recording()
+    path = audio.path
+    assert path != config.RECORDED_AUDIO_FILE
+    slot = IncrementalDictation()
+    slot._session = session
+    slot.recording_saved(path)
+
+    backend._recognize.calls.clear()
+    assert slot.transcribe(backend, path)
+
+    decoded_at_stop = len(backend._recognize.calls)
+    assert decoded_at_stop == len(list(windows(path))) - session.early_windows
+    audio.acknowledge()
+
+
 def test_join_keeps_empty_windows_exactly_like_transcribe(controller, recorder, backend):
     backend._recognize.LABELS = ("", "one", "", "")
     session = DictationSession(controller, backend, recorder)
