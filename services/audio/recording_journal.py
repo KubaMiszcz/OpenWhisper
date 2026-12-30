@@ -25,6 +25,8 @@ CHECKPOINT_SECONDS = 1.0
 # seconds under busy disk I/O or antivirus scanning.
 FINISH_TIMEOUT = 10.0
 COPY_BYTES = 1024 * 1024
+#: The WAV a job transcribes, kept in its recording's session folder.
+SESSION_WAV_NAME = 'audio.wav'
 # How long the writer waits for a block before it looks for a discard.
 POLL_SECONDS = 0.05
 # Queued by finish(), so a writer waiting for the next block stops at once.
@@ -41,6 +43,36 @@ _RECOVERY_SAMPLE_WIDTHS = (1, 2, 3, 4)
 def recovery_directory(output_file: str) -> Path:
     output = Path(output_file).resolve()
     return output.parent / ('.' + output.stem + '-recovery')
+
+
+class JobRecording:
+    """One stopped recording's audio, owned by the job that transcribes it.
+
+    ``path`` is the WAV to transcribe. ``acknowledge`` once the audio is kept
+    elsewhere; until then ``release`` leaves it to be recovered at the next
+    start, as a crash would.
+    """
+
+    def __init__(self, path: str, acknowledge=None, release=None):
+        self.path = path
+        self._acknowledge = acknowledge
+        self._release = release
+
+    def acknowledge(self) -> None:
+        self._finish(self._acknowledge)
+
+    def release(self) -> None:
+        self._finish(self._release)
+
+    def _finish(self, action) -> None:
+        if action is None:
+            return
+        try:
+            action()
+        except OSError:
+            # Another program holds a file open. The audio is safe either
+            # way, and the next start finishes the cleanup.
+            logger.warning('Could not release a recording', exc_info=True)
 
 
 class _Lease:
@@ -255,8 +287,11 @@ class RecordingJournal:
 
 
 def _remove_session(directory):
-    # Delete only our fixed filenames, never recursively follow user paths.
-    for name in ('audio.pcm', 'session.json', 'active.lock', 'discarded'):
+    # Delete only our own filenames, never recursively follow user paths. The
+    # WAV and any half-written copy of it go first: if one is held open, the
+    # rest stays, with its discard marker, for the next start.
+    for name in (SESSION_WAV_NAME, *(path.name for path in directory.glob('tmp*.wav')),
+                 'audio.pcm', 'session.json', 'active.lock', 'discarded'):
         (directory / name).unlink(missing_ok=True)
     directory.rmdir()
 

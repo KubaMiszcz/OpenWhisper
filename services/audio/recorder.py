@@ -15,7 +15,12 @@ from typing import Callable, Iterator, List, Optional
 from config import config
 from services.audio import audio_devices
 from services.audio.audio_devices import InputDevice
-from services.audio.recording_journal import FINISH_TIMEOUT, RecordingJournal
+from services.audio.recording_journal import (
+    FINISH_TIMEOUT,
+    SESSION_WAV_NAME,
+    JobRecording,
+    RecordingJournal,
+)
 from services.audio.wav_metadata import append_origination
 
 logger = logging.getLogger(__name__)
@@ -233,6 +238,7 @@ class AudioRecorder:
         output_file: Optional[str] = None,
         *,
         device_priority: Optional[List[dict]] = None,
+        per_recording_files: bool = False,
     ):
         """Use a private output path for secondary recorders to avoid clobbering.
 
@@ -241,12 +247,19 @@ class AudioRecorder:
             device_priority: Ranked ``{name, hostapi}`` microphones; each
                 recording starts on the first that opens and moves down the
                 list if that one is lost, ending at the system default.
+            per_recording_files: Save each recording beside its journal
+                instead of to ``output_file``, for ``take_recording``.
         """
         self.device_id = device_id
         self.device_priority = audio_devices.normalize_priority(device_priority)
         # The microphone this recording is on; None is PortAudio's default.
         self.active_device: Optional[InputDevice] = None
         self.output_file = output_file or config.RECORDED_AUDIO_FILE
+        self.per_recording_files = per_recording_files
+        # The WAV this recording was saved to, and its journal once a job
+        # took it: still readable until the next recording.
+        self._saved_path: Optional[str] = None
+        self._taken_spool: Optional[RecordingJournal] = None
         self.is_recording = False
         self._audio_spool: Optional[RecordingJournal] = None
         self._recorded_bytes = 0
@@ -1037,9 +1050,11 @@ class AudioRecorder:
         An ordinary save refuses capture loss. The failure-preservation path
         may explicitly save intact journal bytes as a partial recording.
         """
-        filename = filename or self.output_file
-
         journal = self._audio_spool
+        if not filename:
+            filename = (str(journal.directory / SESSION_WAV_NAME)
+                        if self.per_recording_files and journal is not None
+                        else self.output_file)
         if not self._capture_saveable(journal, allow_incomplete):
             return False
 
@@ -1065,6 +1080,7 @@ class AudioRecorder:
 
                 os.replace(temp_path, filename)
                 temp_path = ""
+                self._saved_path = filename
                 self._log_saved(filename, recorded_bytes, recorded_sample_frames, padding_bytes)
                 return True
 
@@ -1154,7 +1170,7 @@ class AudioRecorder:
         its own file handle. Returns None when the capture no longer reaches
         ``offset``: it was cleared or restarted since.
         """
-        spool = self._audio_spool
+        spool = self._audio_spool or self._taken_spool
         if spool is None:
             return b'' if offset == 0 else None
         return spool.read_from(offset)
@@ -1185,6 +1201,7 @@ class AudioRecorder:
             old_bytes = self._recorded_bytes
             self._session_token = object()
             spool, self._audio_spool = self._audio_spool, None
+            self._saved_path = self._taken_spool = None
             self._recorded_bytes = 0
             self._recorded_sample_frames = 0
         if spool is not None:
@@ -1204,6 +1221,25 @@ class AudioRecorder:
                 thread.start()
 
         logger.info(f"Cleared recording data. Old byte count: {old_bytes}")
+
+    def take_recording(self) -> Optional[JobRecording]:
+        """Hand the recording just saved to its job, journal and all.
+
+        None unless this recorder keeps a file per recording and saved one.
+        The next recording no longer releases or replaces its audio.
+        """
+        if not self.per_recording_files:
+            return None
+        with self._callback_lock:
+            journal, path = self._audio_spool, self._saved_path
+            if journal is None or path is None:
+                return None
+            self._audio_spool, self._taken_spool = None, journal
+
+        def acknowledge():
+            journal.close(discard=True)
+
+        return JobRecording(path, acknowledge, journal.close)
 
     def acknowledge_recording(self):
         """Remove the journal only after durable history/audio persistence."""
