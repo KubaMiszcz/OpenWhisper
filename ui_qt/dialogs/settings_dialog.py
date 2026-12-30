@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import config
+from services.system.dev_build import marked
 from services.update.components import component_coordinator
 from services.cleanup.format_utils import format_file_size
 from services.storage.history_manager import history_manager
@@ -731,7 +732,7 @@ class SettingsDialog(QDialog):
         # 32 px is a native .ico size, so it stays crisp instead of resampled.
         icon.setPixmap(app_icon().pixmap(32, 32))
         row.addWidget(icon)
-        brand = QLabel("OpenWhisper")
+        brand = QLabel(marked("OpenWhisper"))
         self.settings_brand = brand
         brand.setObjectName("settingsViewBrand")
         row.addWidget(brand)

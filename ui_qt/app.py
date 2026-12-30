@@ -20,6 +20,7 @@ from ui_qt.utils.font_scale import (
 from ui_qt.utils.theme_manager import ThemeManager
 from ui_qt.utils.tooltip_filter import RoundedTooltipFilter, SnappyTooltipStyle
 from services.system.desktop_session import use_omarchy_ui
+from services.system.dev_build import marked
 from services.system.process_env import set_for_app
 
 APP_NAME = "OpenWhisper"
@@ -77,7 +78,7 @@ class QtApplication:
         # Set before the QApplication is created so macOS shows the right name
         # in the menu bar and About panel.
         QApplication.setApplicationName(APP_NAME)
-        QApplication.setApplicationDisplayName(APP_NAME)
+        QApplication.setApplicationDisplayName(marked(APP_NAME))
         QApplication.setOrganizationName(APP_NAME)
         if sys.platform.startswith("linux"):
             # Must match /usr/share/applications/openwhisper.desktop so Linux

@@ -9,6 +9,7 @@ from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QEvent, QPropertyAnima
 from PyQt6.QtGui import QAction, QKeySequence, QPainter, QPen
 
 from config import config
+from services.system.dev_build import marked
 from services.input.hotkey_manager import format_hotkey_display
 from services.settings import (
     SettingsKey,
@@ -230,7 +231,7 @@ class CustomTitleBar(QFrame):
         layout.addWidget(self.menu_bar, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def _build_title_label(self, layout: QHBoxLayout) -> None:
-        self.title_label = QLabel("OpenWhisper")
+        self.title_label = QLabel(marked("OpenWhisper"))
         self.title_label.setStyleSheet(self._TITLE_LABEL_STYLE)
         layout.addWidget(self.title_label)
 
@@ -487,7 +488,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("OpenWhisper")
+        self.setWindowTitle(marked("OpenWhisper"))
         self._compositor_managed = compositor_managed()
 
         # Keep the explicit Window type flag: setWindowFlags() replaces *all*
@@ -1746,7 +1747,7 @@ class MainWindow(QMainWindow):
             self.history_edge_tab.hide()
             self.history_sidebar.hide()
             self.host_dashboard.show()
-            self.title_bar.title_label.setText("OpenWhisper Host")
+            self.title_bar.title_label.setText(marked("OpenWhisper Host"))
             self._sync_rail()
             self._restore_host_geometry()
             self._remember_host_view()
@@ -1757,7 +1758,7 @@ class MainWindow(QMainWindow):
             self.tabbed_content.show()
             self.history_edge_tab.show()
             self.history_sidebar.show()
-            self.title_bar.title_label.setText("OpenWhisper")
+            self.title_bar.title_label.setText(marked("OpenWhisper"))
             if self._pre_host_geometry is not None and not self._compositor_managed:
                 self.setGeometry(self._pre_host_geometry)
             else:
