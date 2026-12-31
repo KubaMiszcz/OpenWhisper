@@ -152,6 +152,8 @@ class ApplicationController(QObject):
     recording_destination_changed = pyqtSignal(str)
     #: The title of the window a dictation will be pasted back into.
     recording_target_changed = pyqtSignal(str)
+    #: Look at the queued pastes after this many ms.
+    queued_paste_requested = pyqtSignal(int)
     # The user's Cancel reached the actions still running; emitted from the
     # hotkey dispatcher thread too, and ActionRuntime works on the Qt thread.
     actions_cancel_requested = pyqtSignal()
@@ -189,6 +191,11 @@ class ApplicationController(QObject):
         self._backup_in_progress = False
         self.backup_coordinator: Optional[Any] = None
         self.executor = ThreadPoolExecutor(max_workers=2)
+        # Saving a queued dictation's audio frees the microphone, so it must
+        # never wait behind a transcription.
+        self.finalizer_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="dictation-save"
+        )
         self._startup_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="database-startup"
         )
@@ -210,6 +217,7 @@ class ApplicationController(QObject):
             max_workers=1, thread_name_prefix="walkthrough-library"
         )
         self._walkthrough_library_busy = False
+        self._queued_paste_timer: Optional[QTimer] = None
 
         self.hotkey_manager = None
         self.transcription_backends: Dict[str, TranscriptionBackend] = {}
@@ -1014,7 +1022,7 @@ class ApplicationController(QObject):
             if self._walkthrough_library_busy or runtime.writing_up:
                 return "Wait for the walkthrough to finish saving before backing up or restoring."
             if (self._backup_in_progress or self.recorder.is_recording
-                    or runtime._job_active
+                    or runtime._job_active or runtime.queue_pending
                     or bool(getattr(self.current_backend, "is_transcribing", False))):
                 return "Finish recording or transcription before backing up or restoring."
             if (meeting.is_claimed or meeting.is_finalizing or meeting._background_engines
@@ -1267,7 +1275,7 @@ class ApplicationController(QObject):
     def toggle_profile_recording(self, profile_id: str) -> None:
         # A shortcut pressed during capture only stops that capture. Its
         # profile snapshot remains the one chosen when recording started.
-        if self.recorder.is_recording:
+        if self._recording_to_stop():
             self.stop_recording()
         else:
             self.start_profile_recording(profile_id)
@@ -1282,7 +1290,7 @@ class ApplicationController(QObject):
 
     def toggle_action_recording(self, action_id: str) -> None:
         """An action's shortcut: stop the recording, or record for that action."""
-        if self.recorder.is_recording:
+        if self._recording_to_stop():
             self.stop_recording()
         else:
             self.start_action_recording(action_id)
@@ -1292,7 +1300,7 @@ class ApplicationController(QObject):
 
         Hotkey thread, like toggle_recording.
         """
-        if self.recorder.is_recording:
+        if self._recording_to_stop():
             self.stop_recording()
             return
         if self._refuse_dictation_during_meeting():
@@ -1305,12 +1313,18 @@ class ApplicationController(QObject):
             return
         self.transcription_runtime.start_recording(route="hotkey", source="hotkey")
 
+    def _recording_to_stop(self) -> bool:
+        """Whether a shortcut means "stop": not when the recorder is only
+        finishing a queued dictation's post-roll."""
+        return (self.recorder.is_recording
+                and getattr(self.transcription_runtime, "finalizing_queued", False) is not True)
+
     def stop_recording(self) -> None:
         self.transcription_runtime.stop_recording()
 
     def toggle_recording(self) -> bool:
         """Toggle Quick Record, reporting refused starts to the hotkey handler."""
-        if not self.recorder.is_recording:
+        if not self._recording_to_stop():
             return self.start_recording()
         self.stop_recording()
         return True
@@ -1511,6 +1525,7 @@ class ApplicationController(QObject):
         self.recording_target_changed.connect(
             self.ui_controller.overlay.set_target_title
         )
+        self.queued_paste_requested.connect(self._schedule_queued_paste)
         self.minimize_to_tray_requested.connect(
             self.ui_controller.main_window.toggle_tray_visibility
         )
@@ -1518,6 +1533,17 @@ class ApplicationController(QObject):
     def _publish_preview(self, text: str, is_final: bool) -> None:
         """Live preview text as transcription.preview; Qt thread."""
         self._preview_events.offer(self.transcription_runtime._job, text, is_final)
+
+    def _schedule_queued_paste(self, delay_ms: int) -> None:
+        """Qt slot: one timer, so repeated requests don't pile up pumps."""
+        if self._queued_paste_timer is None:
+            self._queued_paste_timer = QTimer(self)
+            self._queued_paste_timer.setSingleShot(True)
+            self._queued_paste_timer.timeout.connect(
+                self.transcription_runtime.pump_queued_pastes)
+        remaining = self._queued_paste_timer.remainingTime()
+        if remaining < 0 or delay_ms < remaining:
+            self._queued_paste_timer.start(delay_ms)
 
     def _on_recording_state_changed(self, is_recording: bool) -> None:
         job = getattr(self.transcription_runtime, "current_job", None)
@@ -1593,7 +1619,8 @@ class ApplicationController(QObject):
         _attempt(lambda: self.record_sync.stop(timeout=2.0), "Error stopping the record sync")
         _attempt(self._stop_remote_engine, "Error stopping the remote engine host")
 
-        for executor in (self.executor, self.component_executor, self.walkthrough_executor):
+        for executor in (self.finalizer_executor, self.executor, self.component_executor,
+                         self.walkthrough_executor):
             _attempt(lambda: executor.shutdown(wait=True, cancel_futures=True),
                      "Error during executor shutdown")
         # The component worker can no longer be warming the audio output.
