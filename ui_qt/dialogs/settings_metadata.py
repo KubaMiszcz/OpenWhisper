@@ -10,6 +10,11 @@ ORIGINAL_WINDOW_DESCRIPTION = (
     "switching back to it. If that window can't be used, nothing is pasted and "
     "the text stays in History."
 )
+QUEUE_DICTATIONS_DESCRIPTION = (
+    "Lets you record the next dictation while earlier ones are still being "
+    "transcribed. Each is pasted into its own window, in the order recorded. "
+    "Needs Paste into original window."
+)
 
 CONTROL_DESTINATIONS = {'mcp_page': 'mcp',
  'mcp_view': 'mcp',
@@ -559,6 +564,11 @@ def merge_page_module(key: str, module) -> None:
 if sys.platform == "win32":
     CONTROL_DESTINATIONS["original_window_tile"] = "general"
     CONTROL_DESTINATIONS["original_window_check"] = "general"
+    CONTROL_DESTINATIONS["queue_dictations_tile"] = "general"
+    CONTROL_DESTINATIONS["queue_dictations_check"] = "general"
     PAGE_SEARCH_FIELDS["general"].insert(3, (
         "original_window_tile", "Paste into original window", ORIGINAL_WINDOW_DESCRIPTION,
+    ))
+    PAGE_SEARCH_FIELDS["general"].insert(4, (
+        "queue_dictations_tile", "Queue dictations", QUEUE_DICTATIONS_DESCRIPTION,
     ))

@@ -73,6 +73,7 @@ from ui_qt.dialogs.settings_binder import SettingsBinder
 from ui_qt.dialogs import settings_microphones
 from ui_qt.dialogs.settings_metadata import (
     ORIGINAL_WINDOW_DESCRIPTION,
+    QUEUE_DICTATIONS_DESCRIPTION,
     CONTROL_DESTINATIONS,
     PAGE_HELP_TEXT,
     PAGE_SEARCH_FIELDS,
@@ -1504,6 +1505,16 @@ class SettingsDialog(QDialog):
             self.original_window_check = self.original_window_tile.checkbox
             original_window.append(self.original_window_tile)
             self.auto_paste_check.toggled.connect(self.original_window_tile.setEnabled)
+            self.queue_dictations_tile = SettingTile(
+                "Queue dictations",
+                QUEUE_DICTATIONS_DESCRIPTION,
+                design_icon("bolt-green.svg"),
+            )
+            self.queue_dictations_check = self.queue_dictations_tile.checkbox
+            original_window.append(self.queue_dictations_tile)
+            # It pastes each dictation into its own window.
+            self.auto_paste_check.toggled.connect(self._update_queue_tile)
+            self.original_window_check.toggled.connect(self._update_queue_tile)
 
         self.restore_clipboard_tile = SettingTile(
             "Restore the clipboard after pasting",
@@ -1587,6 +1598,11 @@ class SettingsDialog(QDialog):
                 self.original_window_check,
                 SettingsKey.PASTE_INTO_ORIGINAL_WINDOW,
                 SettingsKey.PASTE_INTO_ORIGINAL_WINDOW.read,
+            )
+            self._bindings.checkbox(
+                self.queue_dictations_check,
+                SettingsKey.QUEUE_DICTATIONS,
+                SettingsKey.QUEUE_DICTATIONS.read,
             )
         if sys.platform == "darwin":
             permission_row = QHBoxLayout()
@@ -1937,6 +1953,11 @@ class SettingsDialog(QDialog):
         )
         self.accessibility_setup_button.setText(
             "Manage Accessibility…" if trusted else "Set up auto-paste…"
+        )
+
+    def _update_queue_tile(self, *_args):
+        self.queue_dictations_tile.setEnabled(
+            self.auto_paste_check.isChecked() and self.original_window_check.isChecked()
         )
 
     def _open_accessibility_setup(self):
@@ -4725,6 +4746,7 @@ class SettingsDialog(QDialog):
         if self._page_is_loading(GENERAL):
             if window_target.AVAILABLE:
                 self.original_window_tile.setEnabled(self.auto_paste_check.isChecked())
+                self._update_queue_tile()
             self.update_check_check.setChecked(UpdateSettings.from_settings(settings).check_enabled)
             self.update_notify_tile.setEnabled(self.update_check_check.isChecked())
         if self._page_is_loading(RECORDING):
