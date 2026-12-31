@@ -708,10 +708,12 @@ class TranscriptionRuntime:
         self.controller.streaming_runtime.cancel_streaming_session()
         self._discard_echo_capture()
         self._capture.incremental.discard()
-        if self._capture.queued and self._capture.job is not None:
-            # It takes its turn like a stopped one, to report the error.
-            self._hand_off_recording(None)
-            return
+        # Under the lock a stop holds: the recording is handed on only once.
+        with self._capture_lock:
+            if self._capture.queued and self._capture.job is not None:
+                # It takes its turn like a stopped one, to report the error.
+                self._hand_off_recording(None)
+                return
         if self.has_active_job:
             return  # finish_recording_job observes last_capture_error after the save
         if self._claim_job(self._capture.job):

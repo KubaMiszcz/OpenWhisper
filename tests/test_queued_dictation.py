@@ -424,6 +424,23 @@ def test_a_job_started_while_recording_keeps_out_of_the_recordings_context(harne
     assert harness.desk.pasted == [("Editor", "still talking")]
 
 
+def test_a_recording_that_fails_to_capture_takes_its_turn_to_report_it(harness):
+    harness.dictate("first")
+    harness.record("cut off")
+    harness.recorder.last_capture_error = "The microphone stopped"
+
+    harness.runtime.on_capture_error("The microphone stopped")
+    harness.runtime.on_capture_error("The microphone stopped")
+    assert len(harness.controller.finalizer_executor.waiting) == 1
+    harness.controller.finalizer_executor.run()
+    harness.recorder.last_capture_error = None
+    harness.controller.executor.run()
+    harness.paste()
+
+    assert harness.desk.pasted == [("Editor", "first")]
+    assert not harness.runtime.has_active_job
+
+
 def test_without_the_setting_a_second_recording_is_refused(tmp_path, monkeypatch):
     harness = Harness(tmp_path, monkeypatch, queue=False)
     harness.record("first")

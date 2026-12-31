@@ -285,3 +285,19 @@ def test_the_native_calls_work_on_this_process():
     assert native.elevated(os.getpid()) in (True, False)
     assert not native.usable(0)
     assert not wt.activate(replace(wt.WindowTarget(), hwnd=0))
+
+
+@pytest.mark.parametrize("hotkey,keys", [
+    # The default record hotkey, and keys whose scan codes are shared.
+    ("kp *", {0x6A}),
+    ("kp 0", {0x60}),
+    ("right ctrl", {0xA3}),
+    ("ctrl+alt+r", {0x52}),
+    ("f9", {0x78}),
+    ("mouse4", {0x05}),
+])
+def test_a_hotkeys_main_key_is_watched_before_a_paste(hotkey, keys):
+    if not wt.AVAILABLE:
+        pytest.skip("Windows only")
+    assert keys <= set(wt._native().virtual_keys(hotkey))
+    assert wt.keys_held(hotkey) in (True, False)

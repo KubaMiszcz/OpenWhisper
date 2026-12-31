@@ -44,6 +44,8 @@ _VK_UNASSIGNED = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
 #: Shift, Ctrl, Alt and both Windows keys.
 _MODIFIER_KEYS: Final = (0x10, 0x11, 0x12, 0x5B, 0x5C)
+#: The side buttons a hotkey can use.
+_MOUSE_BUTTONS: Final = {"mouse4": 0x05, "mouse5": 0x06}
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,7 @@ class _Native:
             (user32, "ShowWindow", wintypes.BOOL, [wintypes.HWND, ctypes.c_int]),
             (user32, "SetForegroundWindow", wintypes.BOOL, [wintypes.HWND]),
             (user32, "GetAsyncKeyState", ctypes.c_short, [ctypes.c_int]),
-            (user32, "MapVirtualKeyW", wintypes.UINT, [wintypes.UINT, wintypes.UINT]),
+            (user32, "VkKeyScanW", ctypes.c_short, [wintypes.WCHAR]),
             (user32, "keybd_event", None,
              [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]),
             (user32, "AttachThreadInput", wintypes.BOOL,
@@ -162,22 +164,26 @@ class _Native:
         return bool(self._user32.GetAsyncKeyState(virtual_key) & 0x8000)
 
     def virtual_keys(self, hotkey: str) -> list[int]:
-        """The virtual keys of a hotkey such as ``ctrl+alt+space``; unknown names are skipped."""
-        import keyboard
+        """The virtual keys a hotkey's main key may be, named as the hotkeys
+        name them (``kp *`` is the numpad's). Modifiers are not included."""
+        from keyboard._winkeyboard import official_virtual_keys
 
-        found = []
-        for name in (part.strip() for part in (hotkey or "").split("+")):
-            if not name:
-                continue
-            try:
-                codes = keyboard.key_to_scan_codes(name)
-            except ValueError:
-                continue
-            for code in codes[:1]:
-                # MAPVK_VSC_TO_VK_EX tells left from right modifiers.
-                virtual_key = self._user32.MapVirtualKeyW(code, 3)
-                if virtual_key:
-                    found.append(virtual_key)
+        name = (hotkey or "").lower().split("+")[-1].strip()
+        if not name:
+            return []
+        if name in _MOUSE_BUTTONS:
+            return [_MOUSE_BUTTONS[name]]
+        numpad = name.startswith("kp ")
+        name = name.removeprefix("kp ")
+        named = [(key, on_numpad) for key, (known, on_numpad) in official_virtual_keys.items()
+                 if known == name]
+        # Some keys, such as the numpad's Enter, share the main key's code.
+        found = [key for key, on_numpad in named if on_numpad or not numpad]
+        found = found or [key for key, _on_numpad in named]
+        if not found and len(name) == 1:
+            code = self._user32.VkKeyScanW(name)
+            if code != -1:
+                found = [code & 0xFF]
         return found
 
     def raise_window(self, hwnd: int) -> None:
