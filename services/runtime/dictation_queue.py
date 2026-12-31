@@ -7,7 +7,9 @@ an entry from its own threads, so every method takes the queue's lock.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import threading
+import time
 from typing import Any, Optional
 
 #: Stopped; its audio is being saved.
@@ -34,6 +36,25 @@ class Paste:
     timing: Any
 
 
+@dataclasses.dataclass(frozen=True)
+class JobRow:
+    """What the overlay shows of one queued dictation."""
+
+    id: int
+    title: str
+    #: "saving", "waiting", "processing", "transcribing", "cleaning",
+    #: "rewriting" or "ready".
+    state: str
+    #: When its recording stopped, and when it was done; monotonic.
+    since: float
+    until: Optional[float] = None
+    #: How far the transcription is, where the engine says.
+    progress: Optional[float] = None
+
+
+_ids = itertools.count(1)
+
+
 @dataclasses.dataclass(eq=False)
 class QueuedDictation:
     """One stopped dictation from its stop until it is pasted or dropped."""
@@ -42,8 +63,16 @@ class QueuedDictation:
     context: Any
     #: The window it pastes into; dictations for one window keep their order.
     window_key: tuple
+    #: That window's title; kept here, as a finished job's context is reset.
+    title: str = ""
     state: str = FINALIZING
     paste: Optional[Paste] = None
+    id: int = dataclasses.field(default_factory=lambda: next(_ids))
+    since: float = dataclasses.field(default_factory=time.monotonic)
+    ready_at: Optional[float] = None
+    #: What the slot is doing with it, and how far that is.
+    stage: str = "transcribing"
+    progress: Optional[float] = None
 
     @property
     def canceled(self) -> bool:
@@ -58,8 +87,8 @@ class DictationQueue:
         self._entries: list[QueuedDictation] = []
         self._closed = False
 
-    def add(self, context, window_key: tuple) -> QueuedDictation:
-        entry = QueuedDictation(context, window_key)
+    def add(self, context, window_key: tuple, title: str = "") -> QueuedDictation:
+        entry = QueuedDictation(context, window_key, title)
         with self._lock:
             self._entries.append(entry)
         return entry
@@ -77,6 +106,10 @@ class DictationQueue:
     def entry_for(self, context) -> Optional[QueuedDictation]:
         with self._lock:
             return next((e for e in self._entries if e.context is context), None)
+
+    def by_id(self, entry_id: int) -> Optional[QueuedDictation]:
+        with self._lock:
+            return next((e for e in self._entries if e.id == entry_id), None)
 
     def pending(self) -> bool:
         with self._lock:

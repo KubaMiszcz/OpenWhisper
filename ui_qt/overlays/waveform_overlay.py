@@ -26,7 +26,7 @@ from ui_qt.utils.overlay_position import (
     max_height_for_anchor,
     preferred_overlay_position,
 )
-from ui_qt.overlays import live_recording, moments, recording_looks, tidy_lines
+from ui_qt.overlays import job_rows, live_recording, moments, recording_looks, tidy_lines
 from ui_qt.snap import macos
 from ui_qt.utils.palette import token_color
 from ui_qt.waveform_styles import Particle, ParticleStyle, round_pen
@@ -101,6 +101,8 @@ class WaveformOverlay(QWidget):
     walkthrough_finish_requested = pyqtSignal()
     #: The × was clicked while a dictation is transcribed or cleaned up.
     cancel_requested = pyqtSignal()
+    #: The × of one queued dictation's row, by its id.
+    job_cancel_requested = pyqtSignal(int)
 
     STATE_IDLE = "idle"
     STATE_RECORDING = "recording"
@@ -220,6 +222,11 @@ class WaveformOverlay(QWidget):
         self._cornered = False
 
         self.large_file_size_mb = 0.0
+        # Queued dictations listed under the band (set_job_rows).
+        self._rows: tuple = ()
+        self._row_cancel_rects: dict[int, QRectF] = {}
+        self._rows_timer = QTimer(self)
+        self._rows_timer.timeout.connect(self.update)
 
         style_config = config.WAVEFORM_STYLE_CONFIGS.get('particle', {})
         self.style = ParticleStyle(
@@ -297,14 +304,22 @@ class WaveformOverlay(QWidget):
 
             self._draw_background(painter)
 
-            rect = self.rect()
-
-            painter.save()
-            if self._has_cancel_strip():
-                painter.setClipRect(QRectF(0, 0, self.content_width(), self.height()))
-            self._draw_state(painter, rect)
-            painter.restore()
-            self._draw_listening_extras(painter)
+            band = self.band_height()
+            if band:
+                painter.save()
+                if self._has_cancel_strip() or self._rows:
+                    painter.setClipRect(QRectF(0, 0, self.content_width(), band))
+                self._draw_state(painter, QRect(0, 0, self.width(), band))
+                painter.restore()
+                painter.save()
+                if self._rows:
+                    painter.setClipRect(QRectF(0, 0, self.width(), band))
+                self._draw_listening_extras(painter)
+                painter.restore()
+            self._row_cancel_rects = job_rows.draw(
+                painter, self.width(), band, self._rows, self._hover,
+                time.monotonic(), divider_above=bool(band),
+            ) if self._rows else {}
         except Exception as e:
             # paintEvent runs every frame: log the first failure only.
             if not getattr(self, "_paint_error_logged", False):
@@ -318,6 +333,45 @@ class WaveformOverlay(QWidget):
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Error")
             except Exception:
                 pass  # The error frame is cosmetic; the failure is logged above.
+
+    def _band_hidden(self) -> bool:
+        """Rows alone: nothing is being recorded or announced over them."""
+        return bool(self._rows) and self.current_state not in (
+            self.LISTENING_STATES | self._TRANSIENT_STATES)
+
+    def band_height(self) -> int:
+        """The height above the queued rows: the whole overlay without them."""
+        return self.height() - job_rows.height(self._rows)
+
+    def set_job_rows(self, rows) -> None:
+        """List these queued dictations under the band; empty for none.
+
+        The rows keep the overlay up on their own. It stays where it is while
+        they come and go.
+        """
+        rows = tuple(rows)
+        if rows == self._rows:
+            return
+        self._rows = rows
+        if not rows:
+            self._rows_timer.stop()
+            self._row_cancel_rects = {}
+            if self._hover.startswith("row:"):
+                self._set_hover("")
+            if self.current_state == self.STATE_IDLE:
+                self._finish_hide()
+                return
+        elif not self._rows_timer.isActive():
+            self._rows_timer.start(1000 // 15)
+        appearing = bool(rows) and not self.isVisible()
+        if appearing and not (self._embedded and not self.parentWidget().isVisible()):
+            self._anchor_pos = QCursor.pos()
+        self._apply_height()
+        if appearing and self._anchor_pos is not None:
+            self._reposition_near_anchor()
+            self.show()
+        self._sync_cancel()
+        self.update()
 
     def _draw_state(self, painter: QPainter, rect: QRect) -> None:
         """Paint what the current state shows over the background."""
@@ -635,7 +689,7 @@ class WaveformOverlay(QWidget):
         """
         if self._streaming_preview_text:
             if self._streaming_layout == StreamingOverlayLayout.FOOTER:
-                return QRect(0, self.height() - 25, self.width(), 20)
+                return QRect(0, self.band_height() - 25, self.width(), 20)
             return self._header_room.adjusted(-12, 0, 12, 0).toRect()
         return QRect(0, self._band_top() + self._base_height - 25, round(self.content_width()), 20)
 
@@ -748,7 +802,7 @@ class WaveformOverlay(QWidget):
             y = max(0, parent.height() - self.height() - 64)
             self.move(x, y)
             return
-        if self._placed():
+        if self._placed() or (self._rows and self.isVisible()):
             # Where the user put it stays put; growing only nudges it back on screen.
             screen = self.screen()
             if screen is not None:
@@ -795,8 +849,11 @@ class WaveformOverlay(QWidget):
         )
 
     def _apply_height(self):
-        """Grow or shrink the overlay to fit its preview words, or its look under the badge row."""
-        if not self._streaming_preview_text:
+        """Grow or shrink the overlay to fit its preview words, or its look under the badge row,
+        with the queued rows below."""
+        if self._band_hidden():
+            target_height = 0
+        elif not self._streaming_preview_text:
             target_height = self._base_height + self._band_top()
         else:
             effective_max = self._effective_streaming_max_height()
@@ -814,6 +871,7 @@ class WaveformOverlay(QWidget):
                 max(self._base_height, above + bounded.height() + below),
             )
 
+        target_height += job_rows.height(self._rows)
         if target_height != self.overlay_height:
             self.overlay_height = target_height
             self.setFixedSize(self.overlay_width, self.overlay_height)
@@ -958,6 +1016,8 @@ class WaveformOverlay(QWidget):
         )
         if self._caption:
             self._draw_caption(painter)
+        if self._has_cancel_strip():
+            self._draw_cancel(painter)
 
     def _badge_text(self) -> str:
         command = self.current_state == self.STATE_COMMAND_LISTENING
@@ -1028,7 +1088,7 @@ class WaveformOverlay(QWidget):
         font = scaled_font(8, QFont.Weight.Bold)
         text = self._language_text()
         width = self._chip_width()
-        rect = QRectF(self.width() - _BADGE_MARGIN - width, self._title_room() + _BADGE_MARGIN,
+        rect = QRectF(self.content_width() - _BADGE_MARGIN - width, self._title_room() + _BADGE_MARGIN,
                       width, _BADGE_HEIGHT)
         radius = self._badge_radius()
         flash = self._language_flash()
@@ -1173,7 +1233,7 @@ class WaveformOverlay(QWidget):
         the room.
         """
         font = scaled_font(8, QFont.Weight.DemiBold)
-        right = self.width() - _BADGE_MARGIN
+        right = self.content_width() - _BADGE_MARGIN
         if self._chip_visible():
             right -= self._chip_width() + _CONTROL_GAP
         left = _BADGE_MARGIN + (self._badge_width() + _CONTROL_GAP if self._badge_shown() else 0)
@@ -1262,7 +1322,11 @@ class WaveformOverlay(QWidget):
         A walkthrough goes without it, because its Cancel throws the whole
         recording away.
         """
-        return not self._preview and not self._cornered and self.current_state in self._CANCELABLE_STATES
+        if self._preview or self._cornered:
+            return False
+        if self._rows and self.current_state in (self.STATE_RECORDING, self.STATE_STREAMING):
+            return True  # the recording is one of the listed tasks: it has its ×
+        return self.current_state in self._CANCELABLE_STATES
 
     def _cancel_shown(self) -> bool:
         """Whether the × takes clicks.
@@ -1284,7 +1348,7 @@ class WaveformOverlay(QWidget):
 
     def _cancel_rect(self) -> QRectF:
         """The strip itself: all of it takes the click."""
-        return QRectF(self.content_width(), 0, self._cancel_strip_width(), self.height())
+        return QRectF(self.content_width(), 0, self._cancel_strip_width(), self.band_height())
 
     def _sync_cancel(self) -> None:
         """After the state changed: the embedded overlay takes the mouse only while the × does."""
@@ -1318,9 +1382,17 @@ class WaveformOverlay(QWidget):
         painter.restore()
 
     def _hit(self, position: QPointF) -> str:
-        """What a click at ``position`` presses: "language", "snap", "finish", "cancel" or ""."""
-        if self._cancel_shown():
-            return "cancel" if self._cancel_rect().contains(position) else ""
+        """What a click at ``position`` presses: "language", "snap", "finish", "cancel",
+        "row:<id>" or ""."""
+        for entry_id, rect in self._row_cancel_rects.items():
+            if rect.contains(position):
+                return f"row:{entry_id}"
+        if self._rows and position.y() >= self.band_height():
+            return ""
+        if self._cancel_shown() and self._cancel_rect().contains(position):
+            return "cancel"
+        if self.current_state in self._CANCELABLE_STATES and self._cancel_shown():
+            return ""
         if self._chip_hit(position):
             return "language"
         if not self._controls_clickable():
@@ -1341,6 +1413,10 @@ class WaveformOverlay(QWidget):
         if signal is not None:
             event.accept()
             signal.emit()
+            return
+        if target.startswith("row:"):
+            event.accept()
+            self.job_cancel_requested.emit(int(target[4:]))
             return
         if self._drag is not None and self._drag.press(event):
             return
@@ -1771,7 +1847,7 @@ class WaveformOverlay(QWidget):
         t = self.animation_time
         radius = 11.0
         left = 16.0
-        center = QPointF(left + radius + moments.shake_offset(t, 0.2, 0.36, 2.6, 3), self.height() / 2)
+        center = QPointF(left + radius + moments.shake_offset(t, 0.2, 0.36, 2.6, 3), self.band_height() / 2)
         painter.setOpacity(moments.exit_opacity(t, self._transient_ms() / 1000))
         moments.draw_rings(painter, center, t, 0.0, ("warning",), reach=12.0, radius=radius)
         if not self._embedded:
@@ -1779,7 +1855,7 @@ class WaveformOverlay(QWidget):
         moments.draw_disc(painter, center, t, 0.0, "warning", radius=radius)
         moments.draw_glyph(painter, center, t, 0.08, "bang")
         text_left = int(left + 2 * radius + 10)
-        rect = QRect(text_left, 8, self.width() - text_left - 14, self.height() - 16)
+        rect = QRect(text_left, 8, self.width() - text_left - 14, self.band_height() - 16)
         font = scaled_font(10, QFont.Weight.DemiBold)
         enter = moments.phase(t, 0.06, moments.LABEL_S)
         painter.setFont(font)
@@ -1840,7 +1916,7 @@ class WaveformOverlay(QWidget):
         The fade keeps nothing waiting: the text is already delivered, and a
         new recording or notice cancels it (see ``set_state``).
         """
-        if self.isVisible() and self.current_state in self._FADING_STATES:
+        if self.isVisible() and not self._rows and self.current_state in self._FADING_STATES:
             if self._fading_since is None:
                 self._fading_since = time.monotonic()
                 self._sync_cancel()
@@ -1861,16 +1937,19 @@ class WaveformOverlay(QWidget):
         self.timer.stop()
         self.hidden_timer.stop()
 
+        # Queued rows keep the window, and where the user put it.
+        keep = bool(self._rows)
         self.current_state = self.STATE_IDLE
         self._reset_position()
         self.animation_time = 0.0
         self.cancel_progress = 0.0
         self._streaming_preview_text = ""
-        self._anchor_pos = None
         self._unparked_at = None
         self._cornered = False
-        if self._drag is not None:
-            self._drag.reset()
+        if not keep:
+            self._anchor_pos = None
+            if self._drag is not None:
+                self._drag.reset()
         self._end_listening_extras()
         self._sync_cancel()
         self._recording_destination = ""
@@ -1879,6 +1958,10 @@ class WaveformOverlay(QWidget):
         self._collapse_from = []
         self._language = ""
         self._language_choices = ()
+        if keep:
+            self._apply_height()
+            self.update()
+            return
         if self.overlay_height != self._base_height:
             self.overlay_height = self._base_height
             self.setFixedSize(self.overlay_width, self.overlay_height)
