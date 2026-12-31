@@ -42,6 +42,8 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 #: A virtual key Windows assigns no meaning, so no app reacts to it.
 _VK_UNASSIGNED = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
+#: Shift, Ctrl, Alt and both Windows keys.
+_MODIFIER_KEYS: Final = (0x10, 0x11, 0x12, 0x5B, 0x5C)
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,8 @@ class _Native:
             (user32, "IsIconic", wintypes.BOOL, [wintypes.HWND]),
             (user32, "ShowWindow", wintypes.BOOL, [wintypes.HWND, ctypes.c_int]),
             (user32, "SetForegroundWindow", wintypes.BOOL, [wintypes.HWND]),
+            (user32, "GetAsyncKeyState", ctypes.c_short, [ctypes.c_int]),
+            (user32, "MapVirtualKeyW", wintypes.UINT, [wintypes.UINT, wintypes.UINT]),
             (user32, "keybd_event", None,
              [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]),
             (user32, "AttachThreadInput", wintypes.BOOL,
@@ -154,6 +158,28 @@ class _Native:
                 self._base.kernel32.CloseHandle(token)
             self._base.kernel32.CloseHandle(handle)
 
+    def key_down(self, virtual_key: int) -> bool:
+        return bool(self._user32.GetAsyncKeyState(virtual_key) & 0x8000)
+
+    def virtual_keys(self, hotkey: str) -> list[int]:
+        """The virtual keys of a hotkey such as ``ctrl+alt+space``; unknown names are skipped."""
+        import keyboard
+
+        found = []
+        for name in (part.strip() for part in (hotkey or "").split("+")):
+            if not name:
+                continue
+            try:
+                codes = keyboard.key_to_scan_codes(name)
+            except ValueError:
+                continue
+            for code in codes[:1]:
+                # MAPVK_VSC_TO_VK_EX tells left from right modifiers.
+                virtual_key = self._user32.MapVirtualKeyW(code, 3)
+                if virtual_key:
+                    found.append(virtual_key)
+        return found
+
     def raise_window(self, hwnd: int) -> None:
         """Ask for the foreground, which Windows may refuse; the caller verifies."""
         user32 = self._user32
@@ -180,6 +206,20 @@ class _Native:
 @lru_cache(maxsize=1)
 def _native() -> _Native:
     return _Native()
+
+
+def keys_held(hotkey: str = "") -> bool:
+    """Whether a modifier, or a key of ``hotkey``, is down; never raises.
+
+    A paste sent meanwhile would arrive as another shortcut.
+    """
+    try:
+        native = _native()
+        keys = [*_MODIFIER_KEYS, *native.virtual_keys(hotkey)]
+        return any(native.key_down(key) for key in keys)
+    except Exception:
+        logger.debug("Held keys could not be read", exc_info=True)
+        return False
 
 
 def capture() -> WindowTarget:

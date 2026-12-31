@@ -640,6 +640,13 @@ class AudioRecorder:
                 self._pause_started_mono = None
         logger.info("Recording resumed")
 
+    def end_post_roll(self) -> None:
+        """Close a stopping recording now: the user has started the next one."""
+        with self._callback_lock:
+            if not self._stop_requested:
+                return
+        self._end_post_roll("next recording")
+
     def _end_post_roll(self, reason: str) -> None:
         """Wake the recording thread to close the stream before the cap."""
         if not self._post_roll_end_event.is_set():

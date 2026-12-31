@@ -95,6 +95,9 @@ class DictationSession:
         self._fingerprints: list[tuple[float, int, bytes]] = []
         self._invalid: Optional[str] = None
         self._stop = threading.Event()
+        # Held while the recorder is read, so end_capture can wait it out.
+        self._read_lock = threading.Lock()
+        self._capture_ended = False
         self._thread = threading.Thread(
             target=self._run, name="incremental-dictation", daemon=True
         )
@@ -144,6 +147,15 @@ class DictationSession:
         self._wait_for_host = wait_for_host
         self._thread.start()
 
+    def end_capture(self) -> None:
+        """Read the recorder no more: its next recording is about to start.
+
+        Windows already taken still decode, and ``finish`` reads the rest from
+        the saved file.
+        """
+        with self._read_lock:
+            self._capture_ended = True
+
     def discard(self, reason: str = "discarded") -> None:
         """Drop the early text and stop following; never blocks."""
         self._invalidate(reason)
@@ -170,27 +182,10 @@ class DictationSession:
         Returns whether to keep polling: False once the capture has ended or
         the session was stopped or invalidated.
         """
-        # Read first: once capture has ended, the read below gets all of it.
-        recording = bool(self.recorder.is_recording)
-        if self._stop.is_set() or self._invalid:
-            return False
-        if self._resampler is None:
-            # No window completes before a full window of audio exists, so a
-            # short dictation costs one duration check per poll.
-            if self.recorder.get_recording_duration() < MAX_SAMPLES / SAMPLE_RATE:
-                return recording
-            self._resampler = resampler()
-            self._language, self._phrases = self._inputs()
-        # Also how the thread ends promptly at shutdown, when every engine is
-        # cleaned up.
-        reason = self._stale()
-        if reason:
-            self._invalidate(reason)
-            return False
-        data = self.recorder.read_recorded_bytes(self._consumed)
+        with self._read_lock:
+            data, recording = self._read_capture()
         if data is None:
-            self._invalidate("the capture was cleared")
-            return False
+            return recording
         usable = len(data) - len(data) % 2
         if usable:
             self._crc = zlib.crc32(memoryview(data)[:usable], self._crc)
@@ -198,6 +193,33 @@ class DictationSession:
             self._push(np.frombuffer(data, dtype=np.int16, count=usable // 2))
         self._decode_ready()
         return recording and not self._stop.is_set() and not self._invalid
+
+    def _read_capture(self) -> tuple[Optional[bytes], bool]:
+        """``(new audio, whether to keep polling)``; audio None when there is none to take."""
+        if self._capture_ended:
+            return None, False
+        # Read first: once capture has ended, the read below gets all of it.
+        recording = bool(self.recorder.is_recording)
+        if self._stop.is_set() or self._invalid:
+            return None, False
+        if self._resampler is None:
+            # No window completes before a full window of audio exists, so a
+            # short dictation costs one duration check per poll.
+            if self.recorder.get_recording_duration() < MAX_SAMPLES / SAMPLE_RATE:
+                return None, recording
+            self._resampler = resampler()
+            self._language, self._phrases = self._inputs()
+        # Also how the thread ends promptly at shutdown, when every engine is
+        # cleaned up.
+        reason = self._stale()
+        if reason:
+            self._invalidate(reason)
+            return None, False
+        data = self.recorder.read_recorded_bytes(self._consumed)
+        if data is None:
+            self._invalidate("the capture was cleared")
+            return None, False
+        return data, recording
 
     def _push(self, samples: np.ndarray) -> None:
         if not len(samples):
@@ -443,6 +465,13 @@ class IncrementalDictation:
             self._stream_final = self._recording_path = None
         if session is not None:
             session.discard("the recording was canceled")
+
+    def end_capture(self) -> None:
+        """Stop reading the recorder once the stopped dictation is saved."""
+        with self._lock:
+            session = self._session
+        if session is not None:
+            session.end_capture()
 
     def recording_saved(self, audio_path: str) -> None:
         """The stopped dictation is in ``audio_path``; only it may reuse the early work."""
