@@ -26,9 +26,11 @@ from services.input.hotkey_manager import is_accessibility_trusted, send_paste
 from services.runtime.command import CommandRefused
 from services.runtime.dictation_queue import (
     ACTIVE,
+    FINALIZING,
     QUEUED,
     READY,
     DictationQueue,
+    JobRow,
     Paste,
     QueuedDictation,
 )
@@ -96,6 +98,20 @@ QUEUE_SAVE_WAIT_S = 2.0
 QUEUE_PASTE_SPACING_S = config.AUTO_PASTE_CLIPBOARD_RESTORE_DELAY_MS / 1000 + 0.05
 #: How often a paste that has to wait looks again.
 QUEUE_PASTE_POLL_MS = 50
+#: How long a lone finished dictation waits for its paste before it is listed.
+QUEUE_ROW_AFTER_S = 0.4
+#: A queued job's overlay stages, as its row names them and back.
+_ROW_STAGES = {
+    OverlayState.PROCESSING: "processing",
+    OverlayState.TRANSCRIBING: "transcribing",
+    OverlayState.CLEANING: "cleaning",
+    OverlayState.REWRITING: "rewriting",
+}
+_STAGE_STATES = {
+    **{stage: state for state, stage in _ROW_STAGES.items()},
+    "saving": OverlayState.PROCESSING,
+    "waiting": OverlayState.PROCESSING,
+}
 #: How the overlay, the status line and History name a walkthrough.
 WALKTHROUGH_LABEL = "Walkthrough"
 
@@ -309,6 +325,7 @@ class TranscriptionRuntime:
         self._last_paste_at = 0.0
         self._pastes_paused = False
         self._focus_restore: Optional[tuple] = None
+        self._published_rows: tuple[JobRow, ...] = ()
 
     def _contexts(self) -> tuple[JobContext, ...]:
         """The recording's context and the slot's, once when they are one."""
@@ -349,8 +366,93 @@ class TranscriptionRuntime:
         return self._work.queued and self._recording_live()
 
     def _job_overlay(self, state: OverlayState) -> None:
+        stage = _ROW_STAGES.get(state)
+        if stage and self._work.queued:
+            entry = self._queue.entry_for(self._work)
+            if entry is not None:
+                entry.stage = stage
+                self._queue_changed()
         if not self._muted():
             self.controller.overlay_state_update.emit(state)
+
+    def _queue_changed(self) -> None:
+        """A queued dictation changed; any thread. The rows are read on Qt's."""
+        signal = getattr(self.controller, "queue_changed", None)
+        if signal is not None:
+            signal.emit()
+
+    def publish_queue_rows(self) -> None:
+        """Tell the overlay which queued dictations to list; Qt thread.
+
+        A dictation on its own keeps the overlay's usual look, so rows appear
+        only beside a recording, between two of them, or for a finished one
+        that has to wait for its paste.
+        """
+        live = self._recording_live()
+        entries = [e for e in self._queue.entries() if not e.canceled]
+        now = time.monotonic()
+        rows: tuple[JobRow, ...] = ()
+        if entries and (live or len(entries) > 1 or (
+                entries[0].ready_at is not None
+                and now - entries[0].ready_at >= QUEUE_ROW_AFTER_S)):
+            rows = tuple(self._job_row(entry) for entry in entries)
+        if rows == self._published_rows:
+            return
+        alone = not rows and self._published_rows and len(entries) == 1 and not live
+        self._published_rows = rows
+        if alone and entries[0].state != READY:
+            # Back to the usual look, at the stage this one is in.
+            signal = getattr(self.controller, "recording_target_changed", None)
+            if signal is not None:
+                signal.emit(entries[0].title)
+            self.controller.overlay_state_update.emit(
+                _STAGE_STATES[self._job_row(entries[0]).state])
+        signal = getattr(self.controller, "queue_rows_changed", None)
+        if signal is not None:
+            signal.emit(rows)
+
+    def _job_row(self, entry: QueuedDictation) -> JobRow:
+        state = {FINALIZING: "saving", QUEUED: "waiting", READY: "ready"}.get(
+            entry.state, entry.stage)
+        return JobRow(
+            entry.id, entry.title, state, entry.since,
+            until=entry.ready_at, progress=entry.progress if state == "transcribing" else None,
+        )
+
+    def cancel_job(self, entry_id: int) -> None:
+        """The × of one queued dictation; Qt thread. Others and a recording go on."""
+        entry = self._queue.by_id(entry_id)
+        if entry is None or entry.canceled:
+            return
+        if entry.state == ACTIVE:
+            self._cancel_slot_entry(entry)
+        else:
+            self._cancel_queued(entry)
+
+    def _others_to_show(self, entry: QueuedDictation) -> bool:
+        """Whether a recording or another dictation keeps the overlay to itself."""
+        return self._recording_live() or any(
+            other is not entry and not other.canceled for other in self._queue.entries())
+
+    def _cancel_slot_entry(self, entry: QueuedDictation) -> None:
+        context = entry.context
+        with self._job_lock:
+            if not self._job_active or self._work is not context:
+                return
+            context.cancel_requested.set()
+        context.cancel_started_at = time.monotonic()
+        publish_event(
+            event_catalog.RECORDING_CANCELED, event_catalog.recording_canceled(context.job)
+        )
+        self._release_remote_recording(context, pending_only=True)
+        backend = self.controller.current_backend
+        if (backend is not None and getattr(backend, "supports_cancel_event", False) is not True
+                and backend.is_transcribing):
+            backend.cancel_transcription()
+        if not self._others_to_show(entry):
+            self.controller.overlay_state_update.emit(OverlayState.CANCELING)
+        self.controller.status_update.emit("Canceled")
+        self._queue_changed()
 
     def _job_status(self, status: str) -> None:
         if not self._muted():
@@ -652,6 +754,7 @@ class TranscriptionRuntime:
                 self._queue.finish(entry)
             self._pump_queue()
             self._request_paste_pump()
+            self._queue_changed()
         if batch is not None:
             if batch.pending and not canceled:
                 self._submit_next_retry(batch)
@@ -1344,11 +1447,16 @@ class TranscriptionRuntime:
         context = self._capture
         context.stop_timing = timing
         context.cancel_requested = threading.Event()
-        entry = self._queue.add(context, self._window_key(context.job))
+        job = context.job
+        assert job is not None and job.window_target is not None  # queued jobs have one
+        entry = self._queue.add(
+            context, self._window_key(job), job.window_target.title or "No target window"
+        )
         with self._job_lock:
             self._capture = JobContext()
             self._finalizing = context
             self._finalized.clear()
+        self._queue_changed()
         executor = getattr(self.controller, "finalizer_executor", self.controller.executor)
         executor.submit(self._finalize_queued, entry)
 
@@ -1369,12 +1477,14 @@ class TranscriptionRuntime:
                 self._finalized.set()
             entry.state = QUEUED
             self._pump_queue()
+            self._queue_changed()
 
     def _pump_queue(self) -> None:
         """Give the slot to the oldest dictation waiting for it; any thread."""
         entry = self._queue.next_for_slot()
         if entry is None or not self._claim_job(entry.context.job, entry=entry):
             return
+        self._queue_changed()
         self.controller.executor.submit(self._run_queued)
 
     def _run_queued(self) -> None:
@@ -1756,6 +1866,7 @@ class TranscriptionRuntime:
             self._release_remote_recording(self._work, pending_only=True)
             self._job_overlay(cancel_state)
             self.controller.status_update.emit("Canceled")
+            self._queue_changed()
             return True
         if backend and backend.is_transcribing:
             self._cancel_transcription(cancel_state)
@@ -1786,10 +1897,11 @@ class TranscriptionRuntime:
                 event_catalog.recording_canceled(context.job),
             )
             status = "Canceled"
-        if not self._recording_live():
+        if not self._others_to_show(entry):
             self.controller.overlay_state_update.emit(OverlayState.CANCELING)
         self.controller.status_update.emit(status)
         self._notify(status)
+        self._queue_changed()
         logger.info("Queued dictation canceled (%s)", entry.state)
 
     def _cancel_recording(self, cancel_state: OverlayState) -> None:
@@ -2238,6 +2350,12 @@ class TranscriptionRuntime:
         # retranscriptions hold the slot without a job.
         if job is not None and job.mode == JobMode.WALKTHROUGH:
             return
+        if self._work.queued:
+            entry = self._queue.entry_for(self._work)
+            if entry is not None and SettingsKey.SHOW_TRANSCRIPTION_PROGRESS.read(
+                    settings_manager.load_settings((SettingsKey.SHOW_TRANSCRIPTION_PROGRESS,))):
+                entry.progress = fraction
+                self._queue_changed()
         if not self._muted():
             self.controller.transcription_position.emit(fraction)
 
@@ -3250,8 +3368,10 @@ class TranscriptionRuntime:
                     transcript, job, notice, raw_text, self._work.delivery_html,
                     self._work.route_failed, self._work.stop_timing,
                 )
+                entry_in_queue.ready_at = time.monotonic()
                 entry_in_queue.state = READY
                 self._request_paste_pump()
+                self._queue_changed()
             else:
                 self._deliver(transcript, job, notice=notice, before_cleanup=raw_text)
         finally:
@@ -3300,6 +3420,7 @@ class TranscriptionRuntime:
         if wait > 0:
             self._request_paste_pump(int(wait * 1000) + 1)
             return
+        self.publish_queue_rows()
         self._restore_focus()
         recording = self._recording_live()
         for entry in self._queue.pasteable():
@@ -3325,6 +3446,7 @@ class TranscriptionRuntime:
         assert paste is not None
         # Out of the line first: a failed paste must not block the ones after.
         self._queue.finish(entry)
+        self.publish_queue_rows()
         job = paste.job
         target = job.window_target
         previous = None

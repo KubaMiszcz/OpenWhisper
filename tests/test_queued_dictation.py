@@ -477,3 +477,86 @@ def test_the_queue_lets_only_the_oldest_of_each_window_paste():
     assert queue.pasteable() == [entries[0], entries[1], entries[2]]
     queue.close()
     assert queue.pasteable() == [] and queue.next_for_slot() is None
+
+
+# -- the rows the overlay lists ---------------------------------------------
+
+
+def listed(harness):
+    """(window, state) of each row the overlay was last told to show."""
+    harness.runtime.publish_queue_rows()
+    calls = harness.controller.queue_rows_changed.emit.call_args_list
+    return [(row.title, row.state) for row in calls[-1].args[0]] if calls else []
+
+
+def test_a_lone_dictation_has_no_rows(harness):
+    harness.dictate("first")
+    assert listed(harness) == []
+    harness.controller.executor.run()
+    harness.paste()
+    harness.controller.queue_rows_changed.emit.assert_not_called()
+
+
+def test_a_recording_lists_the_dictations_before_it(harness):
+    harness.dictate("first", EDITOR)
+    harness.dictate("second", CHAT)
+    harness.record("third", EDITOR)
+
+    assert listed(harness) == [("Editor", "transcribing"), ("Chat", "waiting")]
+    harness.controller.executor.run_one()
+    assert listed(harness)[0] == ("Editor", "ready")
+
+
+def test_the_last_dictation_left_gets_the_usual_look_back(harness):
+    harness.dictate("first", EDITOR)
+    harness.dictate("second", CHAT)
+    assert len(listed(harness)) == 2
+    harness.controller.overlay_state_update.emit.reset_mock()
+    harness.controller.recording_target_changed.emit.reset_mock()
+
+    harness.controller.executor.run_one()
+    harness.paste()
+
+    assert listed(harness) == []
+    harness.controller.recording_target_changed.emit.assert_called_with("Chat")
+    states = [c.args[0] for c in harness.controller.overlay_state_update.emit.call_args_list]
+    assert states[-1] in (OverlayState.PROCESSING, OverlayState.TRANSCRIBING)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_a_rows_cross_cancels_only_its_own_dictation(harness, position):
+    words = ["first", "second", "third"]
+    for spoken in words:
+        harness.dictate(spoken)
+    harness.record("still talking")
+
+    harness.runtime.publish_queue_rows()
+    rows = harness.controller.queue_rows_changed.emit.call_args.args[0]
+    harness.runtime.cancel_job(rows[position].id)
+
+    assert harness.recorder.is_recording and not harness.recorder.capture_canceled
+    assert len(listed(harness)) == 2
+    harness.controller.executor.run()
+    harness.runtime.stop_recording()
+    harness.controller.finalizer_executor.run()
+    harness.controller.executor.run()
+    harness.paste()
+    expected = [w for i, w in enumerate(words) if i != position] + ["still talking"]
+    assert [text for _window, text in harness.desk.pasted] == expected
+
+
+def test_a_waiting_paste_is_listed_and_can_be_dropped(harness, monkeypatch):
+    monkeypatch.setattr(transcription, "QUEUE_ROW_AFTER_S", 0.0)
+    harness.dictate("first")
+    harness.desk.held = True
+    harness.controller.executor.run()
+    harness.paste()
+    assert listed(harness) == [("Editor", "ready")]
+
+    harness.runtime.cancel_job(harness.runtime._queue.entries()[0].id)
+    harness.desk.held = False
+    harness.paste()
+
+    assert listed(harness) == []
+    assert harness.desk.pasted == []
+    assert harness.words_in_history() == ["first"]

@@ -154,6 +154,9 @@ class ApplicationController(QObject):
     recording_target_changed = pyqtSignal(str)
     #: Look at the queued pastes after this many ms.
     queued_paste_requested = pyqtSignal(int)
+    #: A queued dictation changed; then the rows the overlay lists them as.
+    queue_changed = pyqtSignal()
+    queue_rows_changed = pyqtSignal(object)
     # The user's Cancel reached the actions still running; emitted from the
     # hotkey dispatcher thread too, and ActionRuntime works on the Qt thread.
     actions_cancel_requested = pyqtSignal()
@@ -1526,6 +1529,12 @@ class ApplicationController(QObject):
             self.ui_controller.overlay.set_target_title
         )
         self.queued_paste_requested.connect(self._schedule_queued_paste)
+        self.queue_changed.connect(self.transcription_runtime.publish_queue_rows)
+        if hasattr(self.ui_controller.overlay, "set_job_rows"):
+            self.queue_rows_changed.connect(self.ui_controller.overlay.set_job_rows)
+            self.ui_controller.overlay.job_cancel_requested.connect(
+                self.transcription_runtime.cancel_job
+            )
         self.minimize_to_tray_requested.connect(
             self.ui_controller.main_window.toggle_tray_visibility
         )
@@ -1546,6 +1555,10 @@ class ApplicationController(QObject):
             self._queued_paste_timer.start(delay_ms)
 
     def _on_recording_state_changed(self, is_recording: bool) -> None:
+        # A recording's own row status: earlier dictations are listed under it.
+        queue_changed = getattr(self, "queue_changed", None)
+        if queue_changed is not None:
+            queue_changed.emit()
         job = getattr(self.transcription_runtime, "current_job", None)
         is_walkthrough = is_recording and getattr(job, "mode", None) == JobMode.WALKTHROUGH
         if is_recording:
