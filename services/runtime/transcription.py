@@ -1447,9 +1447,10 @@ class TranscriptionRuntime:
         context = self._capture
         context.stop_timing = timing
         context.cancel_requested = threading.Event()
+        job = context.job
+        assert job is not None and job.window_target is not None  # queued jobs have one
         entry = self._queue.add(
-            context, self._window_key(context.job),
-            context.job.window_target.title or "No target window",
+            context, self._window_key(job), job.window_target.title or "No target window"
         )
         with self._job_lock:
             self._capture = JobContext()

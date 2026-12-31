@@ -1530,10 +1530,11 @@ class ApplicationController(QObject):
         )
         self.queued_paste_requested.connect(self._schedule_queued_paste)
         self.queue_changed.connect(self.transcription_runtime.publish_queue_rows)
-        self.queue_rows_changed.connect(self.ui_controller.overlay.set_job_rows)
-        self.ui_controller.overlay.job_cancel_requested.connect(
-            self.transcription_runtime.cancel_job
-        )
+        if hasattr(self.ui_controller.overlay, "set_job_rows"):
+            self.queue_rows_changed.connect(self.ui_controller.overlay.set_job_rows)
+            self.ui_controller.overlay.job_cancel_requested.connect(
+                self.transcription_runtime.cancel_job
+            )
         self.minimize_to_tray_requested.connect(
             self.ui_controller.main_window.toggle_tray_visibility
         )
@@ -1555,7 +1556,9 @@ class ApplicationController(QObject):
 
     def _on_recording_state_changed(self, is_recording: bool) -> None:
         # A recording's own row status: earlier dictations are listed under it.
-        self.queue_changed.emit()
+        queue_changed = getattr(self, "queue_changed", None)
+        if queue_changed is not None:
+            queue_changed.emit()
         job = getattr(self.transcription_runtime, "current_job", None)
         is_walkthrough = is_recording and getattr(job, "mode", None) == JobMode.WALKTHROUGH
         if is_recording:
