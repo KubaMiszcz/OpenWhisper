@@ -406,9 +406,12 @@ class HotkeyRuntime(QObject):
             # key), so the press continues the hold and its release stops it.
             return
         self._reset_hold()
-        if self.controller.recorder.is_recording:
+        runtime = getattr(self.controller, "transcription_runtime", None)
+        if (self.controller.recorder.is_recording
+                and getattr(runtime, "finalizing_queued", False) is not True):
             # A previous stop's post-roll still owns the recorder; ignore the
-            # press rather than surfacing a failed-start status.
+            # press rather than surfacing a failed-start status. A queued
+            # dictation's post-roll gives way to the new recording instead.
             return
         self._record_press_monotonic = at
         self._hold_epoch = self._recordings_ended

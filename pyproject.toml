@@ -208,6 +208,7 @@ files = [
     "services/lifecycle/handoff.py",
     "services/lifecycle/restart.py",
     "services/runtime/overlay_state.py",
+    "services/runtime/dictation_queue.py",
     "services/runtime/job_context.py",
     "services/runtime/protocols.py",
     "services/runtime/state.py",

@@ -41,6 +41,25 @@ class RemoteRecording:
         return self.recording_id is not None
 
 
+@dataclasses.dataclass
+class StoppedRecording:
+    """What the recorder knew about a capture once it stopped.
+
+    Read before the job runs: a queued dictation's recorder is by then making
+    the next one.
+    """
+
+    echo_reference: Any = None
+    preview_text: str = ""
+    duration: Optional[float] = None
+    capture_error: Optional[str] = None
+    mic_start: Optional[float] = None
+    pause_spans: tuple = ()
+    file_size: Optional[int] = None
+    #: Why nothing can be transcribed, or "".
+    failure: str = ""
+
+
 @dataclasses.dataclass(eq=False)
 class JobContext:
     """One recording and its job. Compared by identity."""
@@ -70,6 +89,13 @@ class JobContext:
     #: Decodes a long dictation's completed windows while it is recorded.
     incremental: IncrementalDictation = dataclasses.field(
         default_factory=IncrementalDictation)
+    #: This dictation may wait in the queue: it pastes into its own window,
+    #: and the next one may be recorded while it is transcribed.
+    queued: bool = False
+    #: An earlier dictation has yet to reach the same window, so the text
+    #: around the caret is read just before this one is pasted.
+    defer_caret: bool = False
+    stopped: Optional[StoppedRecording] = None
 
     # -- the job in the slot --
 
@@ -133,6 +159,8 @@ class JobContext:
         self.recording_profile = None
         self.profile_settings = None
         self.auto_profiles = ()
+        self.queued = False
+        self.defer_caret = False
 
     def reset_after_job(self) -> None:
         """Clear one job's results once it gives up the slot.
@@ -148,6 +176,7 @@ class JobContext:
         self.auto_profiles = ()
         self.active_job = None
         self.audio = None
+        self.stopped = None
         self.saving = False
         self.stop_timing = None
         self.formatting_profile = None
